@@ -228,10 +228,7 @@ pub async fn create(
         created_unix: now,
         exported_unix: None,
     };
-    state.store.put_session(user, &session)?;
-    let mut bow = p.bow;
-    bow.last_end_size = p.end_size;
-    state.store.put_bow(user, &bow)?;
+    state.store.add_session(user, &session, p.end_size)?;
     Ok(Redirect::to(&format!("/sessions/{}", id_hex(session.id))).into_response())
 }
 

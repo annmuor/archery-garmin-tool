@@ -19,11 +19,35 @@ const LOGINS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("logins_v1
 const CEREMONIES: TableDefinition<u128, &[u8]> = TableDefinition::new("ceremonies_v1");
 
 #[derive(Debug)]
-pub struct StoreError(String);
+pub struct StoreError {
+    msg: String,
+    duplicate: bool,
+}
+
+impl StoreError {
+    fn new(msg: impl Into<String>) -> Self {
+        StoreError {
+            msg: msg.into(),
+            duplicate: false,
+        }
+    }
+
+    fn duplicate_credential() -> Self {
+        StoreError {
+            msg: "credential id already registered".into(),
+            duplicate: true,
+        }
+    }
+
+    /// The credential id is already registered (to this or another user).
+    pub fn is_duplicate(&self) -> bool {
+        self.duplicate
+    }
+}
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "store: {}", self.0)
+        write!(f, "store: {}", self.msg)
     }
 }
 
@@ -32,7 +56,7 @@ impl std::error::Error for StoreError {}
 macro_rules! store_err_from {
     ($($t:ty),*) => {$(
         impl From<$t> for StoreError {
-            fn from(e: $t) -> Self { StoreError(e.to_string()) }
+            fn from(e: $t) -> Self { StoreError::new(e.to_string()) }
         }
     )*};
 }
@@ -81,7 +105,7 @@ fn from_json<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
 }
 
 fn utf8(b: &[u8]) -> Result<String> {
-    String::from_utf8(b.to_vec()).map_err(|e| StoreError(e.to_string()))
+    String::from_utf8(b.to_vec()).map_err(|e| StoreError::new(e.to_string()))
 }
 
 /// Key range covering every `(user, *)` entry.
@@ -167,17 +191,50 @@ impl Store {
 
     // ---- credentials ----
 
+    /// Registers a credential for `user`. A credential id is registered at most
+    /// once: re-registering an existing id (for anyone) is refused, as
+    /// webauthn-rs requires of its callers.
     pub fn add_credential(&self, user: Id, cred_id: &[u8], passkey_json: &[u8]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        Self::insert_credential(&tx, user, cred_id, passkey_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Creates the user and its first credential atomically: on a duplicate
+    /// credential id nothing is stored.
+    pub fn create_user_with_credential(
+        &self,
+        id: Id,
+        now: i64,
+        cred_id: &[u8],
+        passkey_json: &[u8],
+    ) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        Self::insert_credential(&tx, id, cred_id, passkey_json)?;
+        tx.open_table(USERS)?
+            .insert(id, to_json(&UserRec { created_unix: now })?.as_slice())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_credential(
+        tx: &redb::WriteTransaction,
+        user: Id,
+        cred_id: &[u8],
+        passkey_json: &[u8],
+    ) -> Result<()> {
         let rec = to_json(&CredRec {
             user,
             passkey: utf8(passkey_json)?,
         })?;
-        let tx = self.db.begin_write()?;
-        tx.open_table(CREDENTIALS)?
-            .insert(cred_id, rec.as_slice())?;
+        let mut creds = tx.open_table(CREDENTIALS)?;
+        if creds.get(cred_id)?.is_some() {
+            return Err(StoreError::duplicate_credential());
+        }
+        creds.insert(cred_id, rec.as_slice())?;
         tx.open_table(USER_CREDENTIALS)?
             .insert((user, cred_id), ())?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -199,7 +256,7 @@ impl Store {
             let mut t = tx.open_table(CREDENTIALS)?;
             let user = match t.get(cred_id)? {
                 Some(v) => from_json::<CredRec>(v.value())?.user,
-                None => return Err(StoreError("unknown credential".into())),
+                None => return Err(StoreError::new("unknown credential")),
             };
             let rec = to_json(&CredRec {
                 user,
@@ -255,6 +312,28 @@ impl Store {
 
     pub fn put_session(&self, user: Id, s: &Session) -> Result<()> {
         self.put(SESSIONS, user, s.id, s)
+    }
+
+    /// Stores a new session and, if its bow still exists, remembers the end
+    /// size on it — in one transaction, touching only `last_end_size`, so a
+    /// concurrent edit or delete of the bow is never undone.
+    pub fn add_session(&self, user: Id, s: &Session, end_size: u32) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            tx.open_table(SESSIONS)?
+                .insert((user, s.id), to_json(s)?.as_slice())?;
+            let mut bows = tx.open_table(BOWS)?;
+            let existing: Option<Bow> = match bows.get((user, s.bow_id))? {
+                Some(v) => Some(from_json(v.value())?),
+                None => None,
+            };
+            if let Some(mut bow) = existing {
+                bow.last_end_size = end_size;
+                bows.insert((user, s.bow_id), to_json(&bow)?.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn session(&self, user: Id, id: Id) -> Result<Option<Session>> {
@@ -546,6 +625,63 @@ mod tests {
             s.credential(b"cred").unwrap(),
             Some((u, b"{\"v\":2}".to_vec()))
         );
+    }
+
+    #[test]
+    fn credential_id_cannot_be_taken_over() {
+        let (s, _f) = store();
+        let a = s.create_user(0).unwrap();
+        s.add_credential(a, b"cred", b"{\"a\":1}").unwrap();
+        let b = s.create_user(0).unwrap();
+        assert!(
+            s.add_credential(b, b"cred", b"{\"b\":1}")
+                .unwrap_err()
+                .is_duplicate()
+        );
+        assert_eq!(
+            s.credential(b"cred").unwrap(),
+            Some((a, b"{\"a\":1}".to_vec()))
+        );
+        assert!(s.credential_ids(b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn registration_with_taken_credential_creates_no_user() {
+        let (s, _f) = store();
+        let a = s.create_user(0).unwrap();
+        s.add_credential(a, b"cred", b"{}").unwrap();
+        let err = s
+            .create_user_with_credential(99, 0, b"cred", b"{}")
+            .unwrap_err();
+        assert!(err.is_duplicate());
+        assert!(!s.user_exists(99).unwrap());
+        assert_eq!(s.user_count().unwrap(), 1);
+        s.create_user_with_credential(100, 0, b"other", b"{}")
+            .unwrap();
+        assert_eq!(s.credential(b"other").unwrap(), Some((100, b"{}".to_vec())));
+        assert_eq!(s.credential_ids(100).unwrap(), vec![b"other".to_vec()]);
+    }
+
+    #[test]
+    fn saving_session_never_resurrects_deleted_bow() {
+        let (s, _f) = store();
+        let u = s.create_user(0).unwrap();
+        let mut b = bow("x");
+        s.put_bow(u, &b).unwrap();
+        // Session saved while the bow still exists: end size is remembered.
+        s.add_session(u, &session(&b, 1_700_000_000), 4).unwrap();
+        assert_eq!(s.bow(u, b.id).unwrap().unwrap().last_end_size, 4);
+        // An edit made elsewhere is kept (only last_end_size changes).
+        b.name = "renamed".into();
+        s.put_bow(u, &b).unwrap();
+        s.add_session(u, &session(&b, 1_700_000_100), 3).unwrap();
+        let stored = s.bow(u, b.id).unwrap().unwrap();
+        assert_eq!((stored.name.as_str(), stored.last_end_size), ("renamed", 3));
+        // Deleted meanwhile: the session is stored, the bow stays deleted.
+        s.delete_bow(u, b.id).unwrap();
+        s.add_session(u, &session(&b, 1_700_000_200), 6).unwrap();
+        assert_eq!(s.bow(u, b.id).unwrap(), None);
+        assert_eq!(s.sessions(u).unwrap().len(), 3);
     }
 
     #[test]

@@ -136,13 +136,22 @@ fn finish_registration(
         })
 }
 
-fn store_passkey(state: &AppState, user: Id, pk: &Passkey) -> Result<(), ApiError> {
-    let json = serde_json::to_vec(pk)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong"))?;
-    state
-        .store
-        .add_credential(user, pk.cred_id().as_ref(), &json)?;
-    Ok(())
+const ALREADY_REGISTERED: ApiError = ApiError(
+    StatusCode::BAD_REQUEST,
+    "this passkey is already registered",
+);
+
+fn passkey_json(pk: &Passkey) -> Result<Vec<u8>, ApiError> {
+    serde_json::to_vec(pk)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong"))
+}
+
+fn duplicate_to_400(e: crate::store::StoreError) -> ApiError {
+    if e.is_duplicate() {
+        ALREADY_REGISTERED
+    } else {
+        e.into()
+    }
 }
 
 fn signed_in_response(state: &AppState, user: Id) -> Result<Response, ApiError> {
@@ -185,8 +194,10 @@ pub async fn register_finish(
         return Err(EXPIRED);
     };
     let pk = finish_registration(&state, &body, &reg)?;
-    state.store.create_user_with_id(user, now_unix())?;
-    store_passkey(&state, user, &pk)?;
+    state
+        .store
+        .create_user_with_credential(user, now_unix(), pk.cred_id().as_ref(), &passkey_json(&pk)?)
+        .map_err(duplicate_to_400)?;
     signed_in_response(&state, user)
 }
 
@@ -263,7 +274,10 @@ pub async fn passkey_finish(
         return Err(EXPIRED);
     }
     let pk = finish_registration(&state, &body, &reg)?;
-    store_passkey(&state, user, &pk)?;
+    state
+        .store
+        .add_credential(user, pk.cred_id().as_ref(), &passkey_json(&pk)?)
+        .map_err(duplicate_to_400)?;
     Ok((
         [(header::SET_COOKIE, ceremony_clear_cookie(&state))],
         Json(json!({ "redirect": "/account" })),
