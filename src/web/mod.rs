@@ -1,5 +1,6 @@
 //! HTTP server: state, router, login cookie, origin guard, errors.
 
+pub mod account;
 pub mod auth;
 pub mod bows;
 pub mod layout;
@@ -258,6 +259,8 @@ pub fn app(state: AppState) -> Router {
         .route("/signin", get(signin_page))
         .route("/signout", post(signout))
         .route("/signup", get(auth::signup_page))
+        .route("/account", get(account::show))
+        .route("/account/delete", post(account::delete))
         .route("/bows", get(bows::list).post(bows::create))
         .route("/bows/new", get(bows::new_form))
         .route("/bows/{id}", get(bows::edit_form).post(bows::update))
