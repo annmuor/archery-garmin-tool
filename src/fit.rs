@@ -41,6 +41,28 @@ pub struct FitActivity {
     pub serial: u32,
 }
 
+/// FIT date_time values below this are system-relative, not absolute.
+const FIT_MIN_ABSOLUTE: i64 = 0x1000_0000;
+/// Longest accepted activity.
+pub const MAX_DURATION_S: u32 = 24 * 3600;
+
+impl FitActivity {
+    /// Checks that the activity can be encoded faithfully.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.duration_s == 0 || self.duration_s > MAX_DURATION_S {
+            return Err("duration must be between 1 second and 24 hours".into());
+        }
+        let lo = FIT_EPOCH_UNIX + FIT_MIN_ABSOLUTE;
+        let hi = FIT_EPOCH_UNIX + i64::from(u32::MAX) - 1 - i64::from(MAX_DURATION_S) - 14 * 3600;
+        for t in [self.start_unix, self.created_unix] {
+            if !(lo..=hi).contains(&t) {
+                return Err("time is outside the FIT date range (1998-07-04 .. 2126)".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Low 32 bits of the id; 0 (invalid for uint32z) maps to 1.
 pub fn serial_from_id(id: u128) -> u32 {
     match id as u32 {
@@ -273,6 +295,34 @@ mod tests {
             .unwrap();
         let base = Local.from_local_datetime(&epoch).unwrap();
         Value::Timestamp(base + Duration::seconds(local_unix - FIT_EPOCH_UNIX))
+    }
+
+    #[test]
+    fn validate_accepts_sample() {
+        assert_eq!(sample().validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_overlong_duration() {
+        let mut a = sample();
+        a.duration_s = 0;
+        assert!(a.validate().is_err());
+        a.duration_s = 86_401;
+        assert!(a.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_dates_fit_cannot_represent() {
+        for start in [
+            0,
+            FIT_EPOCH_UNIX + 1,
+            883_612_800,   /* 1998-01-01 */
+            7_258_118_400, /* 2200-01-01 */
+        ] {
+            let mut a = sample();
+            a.start_unix = start;
+            assert!(a.validate().is_err(), "{start}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use archery_journal::calc::{BowParams, BowType, compute};
-use archery_journal::fit::{FIT_EPOCH_UNIX, FitActivity, encode, serial_from_id};
+use archery_journal::fit::{FitActivity, encode, serial_from_id};
 use chrono::DateTime;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -62,9 +62,6 @@ fn fit_test(a: FitTestArgs) -> Result<(), String> {
     let start = DateTime::parse_from_rfc3339(&a.start)
         .map_err(|e| format!("invalid --start (expected RFC 3339): {e}"))?;
     let start_unix = start.timestamp();
-    if start_unix <= FIT_EPOCH_UNIX {
-        return Err("start time is before 1989-12-31 (FIT epoch)".into());
-    }
     let bow_type = match a.bow_type {
         TypeArg::Recurve => BowType::Recurve,
         TypeArg::Compound => BowType::Compound,
@@ -77,6 +74,7 @@ fn fit_test(a: FitTestArgs) -> Result<(), String> {
         rig_kg: a.rig_kg,
         hold_s: a.hold_s,
     };
+    params.validate()?;
     let r = compute(&params, a.shots);
     let duration_s = a.duration_min.unwrap_or(a.shots).saturating_mul(60);
     let activity = FitActivity {
@@ -87,6 +85,7 @@ fn fit_test(a: FitTestArgs) -> Result<(), String> {
         created_unix: start_unix,
         serial: serial_from_id(a.id),
     };
+    activity.validate()?;
     std::fs::write(&a.out, encode(&activity))
         .map_err(|e| format!("cannot write {}: {e}", a.out.display()))?;
 

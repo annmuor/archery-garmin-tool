@@ -48,6 +48,33 @@ pub struct SessionResult {
 }
 
 impl BowParams {
+    /// Rejects values the model cannot use: non-finite, negative, zero peak
+    /// or draw length, and a compound holding weight above peak.
+    pub fn validate(&self) -> Result<(), String> {
+        let fields = [
+            ("peak weight", self.peak_lb),
+            ("holding weight", self.holding_lb),
+            ("draw length", self.draw_length_in),
+            ("rig weight", self.rig_kg),
+            ("hold time", self.hold_s),
+        ];
+        for (name, v) in fields {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{name} must be a non-negative number"));
+            }
+        }
+        if self.peak_lb == 0.0 {
+            return Err("peak weight must be above 0".into());
+        }
+        if self.draw_length_in == 0.0 {
+            return Err("draw length must be above 0".into());
+        }
+        if self.bow_type == BowType::Compound && self.holding_lb > self.peak_lb {
+            return Err("holding weight cannot exceed peak weight".into());
+        }
+        Ok(())
+    }
+
     fn effective_holding_lb(&self) -> f64 {
         match self.bow_type {
             BowType::Recurve => self.peak_lb,
@@ -153,6 +180,36 @@ mod tests {
         let r = compute(&recurve40(), 120);
         assert_eq!(r.total_drawn_lb, 4800.0);
         assert_eq!(r.hold_seconds, 1800.0);
+    }
+
+    #[test]
+    fn validate_accepts_sane_bows() {
+        assert_eq!(recurve40().validate(), Ok(()));
+        assert_eq!(compound60().validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_negative_and_nan() {
+        for f in [
+            |p: &mut BowParams| p.peak_lb = -40.0,
+            |p: &mut BowParams| p.peak_lb = f64::NAN,
+            |p: &mut BowParams| p.peak_lb = 0.0,
+            |p: &mut BowParams| p.holding_lb = -1.0,
+            |p: &mut BowParams| p.rig_kg = -1.0,
+            |p: &mut BowParams| p.hold_s = f64::INFINITY,
+            |p: &mut BowParams| p.draw_length_in = 0.0,
+        ] {
+            let mut p = compound60();
+            f(&mut p);
+            assert!(p.validate().is_err(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_compound_holding_above_peak() {
+        let mut p = compound60();
+        p.holding_lb = 70.0;
+        assert!(p.validate().is_err());
     }
 
     #[test]
