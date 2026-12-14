@@ -135,3 +135,69 @@ for (const form of document.querySelectorAll('[data-bow-form]')) {
   form.addEventListener('input', update);
   update();
 }
+
+// ---------- session form ----------
+
+// Same model as src/calc.rs; the server's number is the one that is stored.
+const LB_TO_N = 4.448221615, INCH_TO_M = 0.0254, G = 9.81;
+function perShotJoules(p) {
+  const recurve = p.bow_type === 'recurve';
+  const [k, brace] = recurve ? [0.5, 8.5] : [0.75, 7.0];
+  const stroke = Math.max((p.draw_length_in - brace) * INCH_TO_M, 0);
+  const draw = (k * p.peak_lb * LB_TO_N * stroke) / 0.25;
+  const holdLb = recurve ? p.peak_lb : p.holding_lb;
+  const hold = 0.15 * (holdLb * LB_TO_N + 2 * p.rig_kg * G) * p.hold_s;
+  return draw + hold;
+}
+
+const pad = (n) => String(n).padStart(2, '0');
+const localInputValue = (d) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+for (const form of document.querySelectorAll('[data-session-form]')) {
+  const start = form.start, offset = form.utc_offset_min, shots = form.shots;
+  const preview = form.querySelector('[data-preview]');
+  if (start.hasAttribute('data-default-now')) start.value = localInputValue(new Date());
+
+  const syncOffset = () => {
+    const d = new Date(start.value);
+    if (!isNaN(d)) offset.value = String(-d.getTimezoneOffset());
+  };
+  const endSize = () => {
+    const v = form.querySelector('[name=end_size]:checked')?.value;
+    const n = parseInt(v === 'custom' ? form.end_size_custom.value : v, 10);
+    return n > 0 ? n : 1;
+  };
+  const params = () => JSON.parse(form.bow_id.selectedOptions[0]?.dataset.params || 'null');
+  const update = () => {
+    syncOffset();
+    const p = params(), n = parseInt(shots.value, 10);
+    if (!p || !(n > 0)) { preview.textContent = ''; return; }
+    const kcal = Math.round((n * perShotJoules(p)) / 4184);
+    preview.textContent = `≈ ${kcal} kcal · ${Math.round(n * p.peak_lb)} lb drawn`;
+  };
+
+  for (const b of form.querySelectorAll('[data-step]')) {
+    b.addEventListener('click', () => {
+      const cur = parseInt(shots.value, 10) || 0;
+      shots.value = String(Math.max(0, cur + Number(b.dataset.step) * endSize()));
+      update();
+    });
+  }
+  form.end_size_custom.addEventListener('focus', () => {
+    form.querySelector('[name=end_size][value=custom]').checked = true;
+  });
+  form.bow_id.addEventListener('change', () => {
+    const size = form.bow_id.selectedOptions[0]?.dataset.endSize;
+    const chip = form.querySelector(`[name=end_size][value="${size}"]`);
+    if (chip) chip.checked = true;
+    else if (size) {
+      form.querySelector('[name=end_size][value=custom]').checked = true;
+      form.end_size_custom.value = size;
+    }
+  });
+  form.addEventListener('input', update);
+  form.addEventListener('change', update);
+  form.addEventListener('submit', syncOffset);
+  update();
+}

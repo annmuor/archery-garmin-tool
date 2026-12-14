@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod bows;
 pub mod layout;
+pub mod sessions;
 
 use std::sync::Arc;
 
@@ -237,10 +238,6 @@ async fn signin_page() -> maud::Html {
     )
 }
 
-async fn home(CurrentUser(_user): CurrentUser) -> maud::Html {
-    page("Log session", true, html! { h1 { "Log session" } })
-}
-
 async fn signout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
     if let Some(token) = cookie(&headers, LOGIN_COOKIE).and_then(unhex32) {
         state.store.delete_login(token_hash(&token))?;
@@ -251,7 +248,11 @@ async fn signout(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
 
 pub fn app(state: AppState) -> Router {
     Router::new()
-        .route("/", get(home))
+        .route("/", get(sessions::home))
+        .route("/sessions", get(sessions::list).post(sessions::create))
+        .route("/sessions/{id}", get(sessions::detail))
+        .route("/sessions/{id}/delete", post(sessions::delete))
+        .route("/sessions/{id}/exported", post(sessions::set_exported))
         .route("/signin", get(signin_page))
         .route("/signout", post(signout))
         .route("/signup", get(auth::signup_page))
