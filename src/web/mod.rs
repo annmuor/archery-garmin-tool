@@ -1,5 +1,6 @@
 //! HTTP server: state, router, login cookie, origin guard, errors.
 
+pub mod auth;
 pub mod layout;
 
 use std::sync::Arc;
@@ -229,7 +230,7 @@ async fn signin_page() -> maud::Html {
             h1 { "Archery Journal" }
             p { "Log your shooting sessions and add the bow work to Garmin Connect." }
             button.primary type="button" data-passkey="signin" { "Sign in with passkey" }
-            p role="alert" hidden {}
+            p role="alert" {}
             p { "New here? " a href="/signup" { "Create an account" } }
         },
     )
@@ -252,6 +253,13 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(home))
         .route("/signin", get(signin_page))
         .route("/signout", post(signout))
+        .route("/signup", get(auth::signup_page))
+        .route("/auth/register/start", post(auth::register_start))
+        .route("/auth/register/finish", post(auth::register_finish))
+        .route("/auth/login/start", post(auth::login_start))
+        .route("/auth/login/finish", post(auth::login_finish))
+        .route("/auth/passkey/start", post(auth::passkey_start))
+        .route("/auth/passkey/finish", post(auth::passkey_finish))
         .route(
             "/static/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
