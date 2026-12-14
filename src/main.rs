@@ -3,6 +3,8 @@ use std::process::ExitCode;
 
 use archery_journal::calc::{BowParams, BowType, compute};
 use archery_journal::fit::{FitActivity, encode, serial_from_id};
+use archery_journal::store::Store;
+use archery_journal::web;
 use chrono::DateTime;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -17,6 +19,52 @@ struct Cli {
 enum Cmd {
     /// Write a test .fit activity for checking the Garmin Connect import.
     FitTest(FitTestArgs),
+    /// Run the web server.
+    Serve(ServeArgs),
+}
+
+#[derive(clap::Args)]
+struct ServeArgs {
+    #[arg(long, env = "AJ_LISTEN", default_value = "127.0.0.1:8080")]
+    listen: String,
+    #[arg(long, env = "AJ_DB", default_value = "archery-journal.redb")]
+    db: PathBuf,
+    /// Public URL as browsers see it, e.g. https://aj.example.org
+    #[arg(long, env = "AJ_ORIGIN")]
+    origin: String,
+    /// Code new users must enter to sign up.
+    #[arg(long, env = "AJ_INVITE_CODE", hide_env_values = true)]
+    invite_code: String,
+}
+
+fn serve(a: ServeArgs) -> Result<(), String> {
+    tracing_subscriber::fmt().with_target(false).init();
+    let store = Store::open(&a.db).map_err(|e| e.to_string())?;
+    let state = web::new_state(store.clone(), &a.origin, &a.invite_code)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                match store.gc(web::now_unix()) {
+                    Ok(n) if n > 0 => tracing::info!("gc removed {n} expired records"),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("gc: {e}"),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(&a.listen)
+            .await
+            .map_err(|e| format!("cannot listen on {}: {e}", a.listen))?;
+        tracing::info!("listening on {} for {}", a.listen, a.origin);
+        axum::serve(listener, web::app(state))
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())
+    })
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -98,13 +146,15 @@ fn fit_test(a: FitTestArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().cmd {
-        Cmd::FitTest(a) => match fit_test(a) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
-        },
+    let r = match Cli::parse().cmd {
+        Cmd::FitTest(a) => fit_test(a),
+        Cmd::Serve(a) => serve(a),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
