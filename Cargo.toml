@@ -29,3 +29,4 @@ fitparser = "0.12"
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
+webauthn-authenticator-rs = { version = "0.6", features = ["softpasskey"] }

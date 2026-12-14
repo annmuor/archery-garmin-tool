@@ -4,7 +4,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use maud::{Html, html};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,10 +23,13 @@ const CEREMONY_TTL_S: i64 = 300;
 const USER_NAME: &str = "archery-journal";
 const USER_DISPLAY_NAME: &str = "Archery Journal";
 
+// The user id is stored as hex: serde's internally tagged enums buffer their
+// content and cannot carry u128 numbers ("u128 is not supported").
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Ceremony {
     Register {
+        #[serde(with = "id_hex_serde")]
         user: Id,
         state: PasskeyRegistration,
     },
@@ -34,12 +37,27 @@ enum Ceremony {
         state: DiscoverableAuthentication,
     },
     AddPasskey {
+        #[serde(with = "id_hex_serde")]
         user: Id,
         state: PasskeyRegistration,
     },
 }
 
+mod id_hex_serde {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(id: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&crate::model::id_hex(*id))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let s = String::deserialize(d)?;
+        crate::model::parse_id(&s).ok_or_else(|| D::Error::custom("invalid id"))
+    }
+}
+
 /// JSON error for the fetch() calls from app.js.
+#[derive(Debug)]
 pub struct ApiError(StatusCode, &'static str);
 
 impl IntoResponse for ApiError {
@@ -97,7 +115,10 @@ fn take(state: &AppState, headers: &HeaderMap) -> Result<Ceremony, ApiError> {
         .and_then(parse_id)
         .ok_or(EXPIRED)?;
     let json = state.store.take_ceremony(id, now_unix())?.ok_or(EXPIRED)?;
-    serde_json::from_slice(&json).map_err(|_| EXPIRED)
+    serde_json::from_slice(&json).map_err(|e| {
+        tracing::error!("stored ceremony does not decode: {e}");
+        EXPIRED
+    })
 }
 
 /// Passkey registration options that insist on a discoverable credential, so
@@ -158,10 +179,10 @@ fn duplicate_to_400(e: crate::store::StoreError) -> ApiError {
 fn signed_in_response(state: &AppState, user: Id) -> Result<Response, ApiError> {
     let login = start_login(&state.store, user, state.config.secure_cookies())?;
     Ok((
-        [
+        AppendHeaders([
             (header::SET_COOKIE, login),
             (header::SET_COOKIE, ceremony_clear_cookie(state)),
-        ],
+        ]),
         Json(json!({ "redirect": "/" })),
     )
         .into_response())
@@ -309,4 +330,55 @@ pub async fn signup_page() -> Html {
             p { "Already have an account? " a href="/signin" { "Sign in" } }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (AppState, tempfile::NamedTempFile) {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let store = crate::store::Store::open(f.path()).unwrap();
+        (
+            super::super::new_state(store, "http://localhost:8080", "x").unwrap(),
+            f,
+        )
+    }
+
+    /// A stored ceremony must decode again; a failure here shows up to the
+    /// user as "sign-in expired".
+    #[test]
+    fn every_ceremony_kind_roundtrips_through_the_store() {
+        let (st, _f) = state();
+        let user = u128::MAX - 7; // large ids are the normal case (random 128-bit)
+        let (_, reg) = registration(&st, user, None).unwrap();
+        let (_, auth) = st.webauthn.start_discoverable_authentication().unwrap();
+        let ceremonies = [
+            Ceremony::Register {
+                user,
+                state: reg.clone(),
+            },
+            Ceremony::Login { state: auth },
+            Ceremony::AddPasskey { user, state: reg },
+        ];
+        for c in &ceremonies {
+            let cookie = begin(&st, c).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                cookie.split(';').next().unwrap().parse().unwrap(),
+            );
+            let back = take(&st, &headers)
+                .map_err(|e| e.1)
+                .expect("ceremony decodes");
+            match (c, back) {
+                (Ceremony::Register { user: a, .. }, Ceremony::Register { user: b, .. })
+                | (Ceremony::AddPasskey { user: a, .. }, Ceremony::AddPasskey { user: b, .. }) => {
+                    assert_eq!(*a, b)
+                }
+                (Ceremony::Login { .. }, Ceremony::Login { .. }) => {}
+                _ => panic!("wrong ceremony kind"),
+            }
+        }
+    }
 }
