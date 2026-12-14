@@ -64,12 +64,10 @@ impl FitActivity {
     }
 }
 
-/// Low 32 bits of the id; 0 (invalid for uint32z) maps to 1.
+/// XOR of the id's four 32-bit words; 0 (invalid for uint32z) maps to 1.
 pub fn serial_from_id(id: u128) -> u32 {
-    match id as u32 {
-        0 => 1,
-        s => s,
-    }
+    let folded = (id as u32) ^ ((id >> 32) as u32) ^ ((id >> 64) as u32) ^ ((id >> 96) as u32);
+    folded.max(1)
 }
 
 /// Running FIT CRC-16 (algorithm from the FIT SDK).
@@ -394,6 +392,15 @@ mod tests {
         let mut a = sample();
         a.serial = 43;
         assert_ne!(encode(&a), encode(&sample()));
+    }
+
+    #[test]
+    fn serial_uses_all_bits() {
+        assert_ne!(serial_from_id(1), serial_from_id(1 | (2u128 << 64)));
+        assert_ne!(serial_from_id(5), serial_from_id(5 | (9u128 << 96)));
+        assert_eq!(serial_from_id(0), 1);
+        // 1 ^ 1 = 0, which maps to 1.
+        assert_eq!(serial_from_id(1 | (1u128 << 32)), 1);
     }
 
     #[test]

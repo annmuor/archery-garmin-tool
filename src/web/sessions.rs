@@ -2,7 +2,7 @@
 
 use axum::Form;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use chrono::{DateTime, NaiveDateTime};
 use maud::{Html, html};
@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::{AppError, AppState, CurrentUser, now_unix, page};
 use crate::calc::compute;
+use crate::export::local_start;
 use crate::fit::FitActivity;
 use crate::model::{Bow, Id, Session, id_hex, new_id, parse_id};
 
@@ -27,13 +28,6 @@ pub struct SessionForm {
     pub end_size_custom: String,
     pub shots: String,
     pub duration_min: String,
-}
-
-/// The session's start in its own local time.
-pub fn local_start(s: &Session) -> NaiveDateTime {
-    DateTime::from_timestamp(s.start_unix + i64::from(s.utc_offset_min) * 60, 0)
-        .unwrap_or_default()
-        .naive_utc()
 }
 
 fn fmt_num(v: f64) -> String {
@@ -372,4 +366,68 @@ pub async fn set_exported(
     };
     state.store.put_session(user, &s)?;
     Ok(Redirect::to(&format!("/sessions/{}", id_hex(s.id))).into_response())
+}
+
+fn attachment(content_type: &'static str, filename: &str, body: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// One session's FIT file. Marks the session exported (keeps the first time).
+pub async fn download_fit(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let mut s = owned_session(&state, user, &id)?;
+    let bytes = crate::fit::encode(&crate::export::activity(&s));
+    if s.exported_unix.is_none() {
+        s.exported_unix = Some(now_unix());
+        state.store.put_session(user, &s)?;
+    }
+    Ok(attachment(
+        "application/vnd.ant.fit",
+        &crate::export::filename(&s),
+        bytes,
+    ))
+}
+
+/// All sessions not yet exported, as one zip; marks them exported.
+pub async fn download_pending(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> Result<Response, AppError> {
+    let pending: Vec<Session> = state
+        .store
+        .sessions(user)?
+        .into_iter()
+        .filter(|s| s.exported_unix.is_none())
+        .collect();
+    if pending.is_empty() {
+        return Ok(Redirect::to("/sessions").into_response());
+    }
+    let bytes = crate::export::zip(&pending).map_err(|e| AppError::Internal(e.to_string()))?;
+    let now = now_unix();
+    for mut s in pending {
+        s.exported_unix = Some(now);
+        state.store.put_session(user, &s)?;
+    }
+    let today = DateTime::from_timestamp(now, 0)
+        .unwrap_or_default()
+        .format("%Y%m%d");
+    Ok(attachment(
+        "application/zip",
+        &format!("archery-pending-{today}.zip"),
+        bytes,
+    ))
 }

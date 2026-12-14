@@ -18,6 +18,8 @@ const G: f64 = 9.81;
 const BRACE_RECURVE_IN: f64 = 8.5;
 const BRACE_COMPOUND_IN: f64 = 7.0;
 pub const J_PER_KCAL: f64 = 4184.0;
+/// 0xFFFF means "invalid" in FIT's uint16.
+const MAX_KCAL: f64 = 65_534.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,7 +42,7 @@ pub struct BowParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionResult {
     pub kcal_exact: f64,
-    /// `kcal_exact` rounded, saturating at `u16::MAX`.
+    /// `kcal_exact` rounded, capped at 65 534 (0xFFFF is FIT's "invalid").
     pub kcal: u16,
     pub total_drawn_lb: f64,
     /// Time at holding weight; also the time the rig is held.
@@ -104,8 +106,7 @@ pub fn compute(p: &BowParams, shots: u32) -> SessionResult {
     let kcal_exact = n * per_shot_joules(p) / J_PER_KCAL;
     SessionResult {
         kcal_exact,
-        // `as` saturates for floats.
-        kcal: kcal_exact.round() as u16,
+        kcal: kcal_exact.round().min(MAX_KCAL) as u16,
         total_drawn_lb: n * p.peak_lb,
         hold_seconds: n * p.hold_s,
         holding_lb: p.effective_holding_lb(),
@@ -213,6 +214,11 @@ mod tests {
         let mut p = compound60();
         p.holding_lb = 70.0;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn kcal_never_hits_invalid_sentinel() {
+        assert_eq!(compute(&compound60(), 1_000_000).kcal, 65_534);
     }
 
     #[test]
