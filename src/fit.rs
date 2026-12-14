@@ -1,0 +1,1 @@
+//! Minimal FIT activity encoder.
