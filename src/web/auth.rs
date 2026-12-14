@@ -84,9 +84,10 @@ fn begin(state: &AppState, c: &Ceremony) -> Result<String, ApiError> {
     let id = new_id();
     let json = serde_json::to_vec(c)
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "something went wrong"))?;
+    let now = now_unix();
     state
         .store
-        .put_ceremony(id, &json, now_unix() + CEREMONY_TTL_S)?;
+        .put_ceremony_at(id, &json, now + CEREMONY_TTL_S, now)?;
     Ok(ceremony_set_cookie(state, id))
 }
 
@@ -166,6 +167,13 @@ fn signed_in_response(state: &AppState, user: Id) -> Result<Response, ApiError> 
         .into_response())
 }
 
+/// Compares SHA-256 digests, so response timing reveals nothing about how
+/// much of a guess matched.
+fn invite_matches(given: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(given.as_bytes()) == Sha256::digest(expected.as_bytes())
+}
+
 #[derive(Deserialize)]
 pub struct InviteBody {
     invite: String,
@@ -176,7 +184,7 @@ pub async fn register_start(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let invite: Option<InviteBody> = serde_json::from_slice(&body).ok();
-    if invite.map(|i| i.invite) != Some(state.config.invite_code.clone()) {
+    if !invite.is_some_and(|i| invite_matches(&i.invite, &state.config.invite_code)) {
         return Err(ApiError(StatusCode::FORBIDDEN, "invalid invite code"));
     }
     let user = new_id();

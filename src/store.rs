@@ -390,12 +390,34 @@ impl Store {
     // ---- ceremonies ----
 
     pub fn put_ceremony(&self, id: Id, state_json: &[u8], expires_unix: i64) -> Result<()> {
+        self.put_ceremony_at(id, state_json, expires_unix, i64::MIN)
+    }
+
+    /// Stores a ceremony and, in the same transaction, drops every ceremony
+    /// that expired by `now`, so unauthenticated sign-in attempts can't pile
+    /// up between gc runs.
+    pub fn put_ceremony_at(
+        &self,
+        id: Id,
+        state_json: &[u8],
+        expires_unix: i64,
+        now: i64,
+    ) -> Result<()> {
         let rec = to_json(&CeremonyRec {
             state: utf8(state_json)?,
             expires_unix,
         })?;
         let tx = self.db.begin_write()?;
-        tx.open_table(CEREMONIES)?.insert(id, rec.as_slice())?;
+        {
+            let mut t = tx.open_table(CEREMONIES)?;
+            t.extract_if(.., |_, v| {
+                from_json::<CeremonyRec>(v)
+                    .map(|c| c.expires_unix <= now)
+                    .unwrap_or(true)
+            })?
+            .for_each(drop);
+            t.insert(id, rec.as_slice())?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -712,6 +734,19 @@ mod tests {
         assert_eq!(s.take_ceremony(7, 50).unwrap(), None);
         s.put_ceremony(8, b"state", 100).unwrap();
         assert_eq!(s.take_ceremony(8, 100).unwrap(), None);
+    }
+
+    #[test]
+    fn new_ceremony_purges_expired_ones() {
+        let (s, _f) = store();
+        s.put_ceremony(1, b"old", 100).unwrap();
+        s.put_ceremony(2, b"live", 1_000).unwrap();
+        s.put_ceremony_at(3, b"new", 1_000, 200).unwrap();
+        // The expired one is gone even though nobody took it or ran gc.
+        assert_eq!(s.gc(0).unwrap(), 0);
+        assert_eq!(s.take_ceremony(1, 0).unwrap(), None);
+        assert_eq!(s.take_ceremony(2, 200).unwrap(), Some(b"live".to_vec()));
+        assert_eq!(s.take_ceremony(3, 200).unwrap(), Some(b"new".to_vec()));
     }
 
     #[test]

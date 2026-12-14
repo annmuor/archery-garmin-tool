@@ -148,3 +148,31 @@ async fn downloads_require_login() {
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(location(&h), "/signin");
 }
+
+#[tokio::test]
+async fn cross_site_download_refused_and_not_marked() {
+    let t = test_app();
+    let (user, cookie) = setup(&t, 1).await;
+    let id = id_hex(t.store.sessions(user).unwrap()[0].id);
+    for path in [
+        format!("/sessions/{id}/fit"),
+        "/export/pending.zip".to_string(),
+    ] {
+        let req = axum::http::Request::get(&path)
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (st, _, _) = send_bytes(&t.app, req).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(t.store.sessions(user).unwrap()[0].exported_unix.is_none());
+    // Same-origin (and browsers that don't send the header) still work.
+    let req = axum::http::Request::get(format!("/sessions/{id}/fit"))
+        .header("cookie", &cookie)
+        .header("sec-fetch-site", "same-origin")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (st, _, _) = send_bytes(&t.app, req).await;
+    assert_eq!(st, StatusCode::OK);
+}

@@ -380,12 +380,24 @@ fn attachment(content_type: &'static str, filename: &str, body: Vec<u8>) -> Resp
         .into_response()
 }
 
+/// Downloads mark sessions exported, so refuse them when a browser says the
+/// request came from another site (a link or redirect elsewhere). Browsers
+/// that don't send `Sec-Fetch-Site` are allowed.
+fn refuse_cross_site(headers: &axum::http::HeaderMap) -> Result<(), AppError> {
+    match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        Some("cross-site") => Err(AppError::Forbidden),
+        _ => Ok(()),
+    }
+}
+
 /// One session's FIT file. Marks the session exported (keeps the first time).
 pub async fn download_fit(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
+    refuse_cross_site(&headers)?;
     let mut s = owned_session(&state, user, &id)?;
     let bytes = crate::fit::encode(&crate::export::activity(&s));
     if s.exported_unix.is_none() {
@@ -403,7 +415,9 @@ pub async fn download_fit(
 pub async fn download_pending(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
+    refuse_cross_site(&headers)?;
     let pending: Vec<Session> = state
         .store
         .sessions(user)?

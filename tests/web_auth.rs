@@ -215,3 +215,48 @@ async fn add_passkey_requires_login() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+/// A well-formed assertion (not garbage) for a passkey the server doesn't
+/// know, or whose user handle doesn't match its owner, is refused.
+#[tokio::test]
+async fn well_formed_assertion_for_unknown_or_mismatched_passkey_is_400() {
+    use base64::Engine as _;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let t = test_app();
+    let owner = t.store.create_user(0).unwrap();
+    t.store.add_credential(owner, b"known-cred", b"{}").unwrap();
+    let other = t.store.create_user(0).unwrap();
+    let cases = [
+        (b"unknown-cred".as_slice(), owner),
+        (b"known-cred".as_slice(), other), // handle of a different user
+    ];
+    for (cred, handle) in cases {
+        let (_, h, _) = send(&t.app, post_json("/auth/login/start", None, "")).await;
+        let cer = ceremony_cookie(&h);
+        let body = serde_json::json!({
+            "id": b64(cred),
+            "rawId": b64(cred),
+            "type": "public-key",
+            "extensions": {},
+            "response": {
+                "authenticatorData": b64(&[0u8; 37]),
+                "clientDataJSON": b64(br#"{"type":"webauthn.get","challenge":"x","origin":"http://localhost:8080"}"#),
+                "signature": b64(&[1u8; 64]),
+                "userHandle": b64(&handle.to_be_bytes()),
+            }
+        });
+        let (st, h, text) = send(
+            &t.app,
+            post_json("/auth/login/finish", Some(&cer), &body.to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("passkey not recognised"), "{text}");
+        assert!(
+            !set_cookies(&h)
+                .iter()
+                .any(|c| c.starts_with("aj_login=") && !c.contains("Max-Age=0"))
+        );
+    }
+    assert_eq!(t.store.user_count().unwrap(), 2);
+}
