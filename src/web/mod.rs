@@ -1,6 +1,7 @@
 //! HTTP server: state, router, login cookie, origin guard, errors.
 
 pub mod auth;
+pub mod bows;
 pub mod layout;
 
 use std::sync::Arc;
@@ -254,6 +255,10 @@ pub fn app(state: AppState) -> Router {
         .route("/signin", get(signin_page))
         .route("/signout", post(signout))
         .route("/signup", get(auth::signup_page))
+        .route("/bows", get(bows::list).post(bows::create))
+        .route("/bows/new", get(bows::new_form))
+        .route("/bows/{id}", get(bows::edit_form).post(bows::update))
+        .route("/bows/{id}/delete", post(bows::delete))
         .route("/auth/register/start", post(auth::register_start))
         .route("/auth/register/finish", post(auth::register_finish))
         .route("/auth/login/start", post(auth::login_start))

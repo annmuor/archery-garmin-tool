@@ -114,3 +114,24 @@ for (const btn of document.querySelectorAll('[data-passkey]')) {
     }
   });
 }
+
+// ---------- bow form ----------
+
+const num = (v) => {
+  const n = parseFloat(String(v).replace(',', '.'));
+  return Number.isFinite(n) ? n : NaN;
+};
+
+for (const form of document.querySelectorAll('[data-bow-form]')) {
+  const only = form.querySelector('[data-compound-only]');
+  const letOff = form.querySelector('[data-let-off]');
+  const update = () => {
+    const compound = form.querySelector('[name=bow_type]:checked')?.value === 'compound';
+    only.hidden = !compound;
+    const peak = num(form.peak_lb.value), hold = num(form.holding_lb.value);
+    letOff.textContent = compound && peak > 0 && hold >= 0 && hold <= peak
+      ? `Let-off ${Math.round((1 - hold / peak) * 100)} %` : '';
+  };
+  form.addEventListener('input', update);
+  update();
+}
