@@ -1,5 +1,7 @@
 //! Bow-work calorie and load model. All internals in SI units.
 
+use serde::{Deserialize, Serialize};
+
 pub const LB_TO_N: f64 = 4.448_221_615;
 pub const INCH_TO_M: f64 = 0.0254;
 
@@ -17,13 +19,14 @@ const BRACE_RECURVE_IN: f64 = 8.5;
 const BRACE_COMPOUND_IN: f64 = 7.0;
 pub const J_PER_KCAL: f64 = 4184.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BowType {
     Recurve,
     Compound,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BowParams {
     pub bow_type: BowType,
     pub peak_lb: f64,
@@ -34,7 +37,7 @@ pub struct BowParams {
     pub hold_s: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionResult {
     pub kcal_exact: f64,
     /// `kcal_exact` rounded, saturating at `u16::MAX`.
