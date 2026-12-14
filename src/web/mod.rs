@@ -23,7 +23,7 @@ use webauthn_rs::{Webauthn, WebauthnBuilder};
 use crate::model::Id;
 use crate::store::{Store, StoreError};
 
-pub use layout::page;
+pub use layout::{Nav, page};
 
 pub const LOGIN_COOKIE: &str = "aj_login";
 pub const LOGIN_TTL_S: i64 = 90 * 24 * 3600;
@@ -190,7 +190,7 @@ impl IntoResponse for AppError {
         };
         let body = page(
             "Error",
-            false,
+            Nav::None,
             html! { p role="alert" { (msg) } p { a href="/" { "Back" } } },
         );
         (status, body).into_response()
@@ -228,7 +228,7 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
 async fn signin_page() -> maud::Html {
     page(
         "Sign in",
-        false,
+        Nav::None,
         html! {
             h1 { "Archery Journal" }
             p { "Log your shooting sessions and add the bow work to Garmin Connect." }

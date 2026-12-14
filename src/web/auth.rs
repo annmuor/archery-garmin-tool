@@ -15,7 +15,7 @@ use webauthn_rs::prelude::{
 
 use webauthn_rs_proto::ResidentKeyRequirement;
 
-use super::{AppState, CurrentUser, cookie, now_unix, page, set_cookie, start_login};
+use super::{AppState, CurrentUser, Nav, cookie, now_unix, page, set_cookie, start_login};
 use crate::model::{Id, id_hex, new_id, parse_id};
 
 const CEREMONY_COOKIE: &str = "aj_cer";
@@ -317,7 +317,7 @@ pub async fn passkey_finish(
 pub async fn signup_page() -> Html {
     page(
         "Create account",
-        false,
+        Nav::None,
         html! {
             h1 { "Create an account" }
             p { "Your account is just a passkey: no email, no password, no name." }

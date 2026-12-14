@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Html, html};
 use serde::Deserialize;
 
-use super::{AppError, AppState, CurrentUser, page};
+use super::{AppError, AppState, CurrentUser, Nav, page};
 use crate::calc::{BowParams, BowType};
 use crate::model::{Bow, Id, id_hex, new_id, parse_id};
 
@@ -123,7 +123,7 @@ fn form_page(
     let compound = f.bow_type == "compound";
     page(
         title,
-        true,
+        Nav::Bows,
         html! {
             h1 { (title) }
             form method="post" action=(action) data-bow-form {
@@ -195,7 +195,7 @@ pub async fn list(
     let bows = state.store.bows(user)?;
     Ok(page(
         "Bows",
-        true,
+        Nav::Bows,
         html! {
             h1 { "Bows" }
             @if bows.is_empty() { p { "No bows yet." } }
@@ -243,7 +243,8 @@ pub async fn create(
         last_end_size: DEFAULT_END_SIZE,
     };
     state.store.put_bow(user, &bow)?;
-    Ok(Redirect::to("/bows").into_response())
+    // Straight to logging a session with the new bow.
+    Ok(Redirect::to(&format!("/?bow={}", id_hex(bow.id))).into_response())
 }
 
 pub async fn edit_form(

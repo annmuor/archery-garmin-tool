@@ -139,3 +139,36 @@ fn secure_cookies_only_off_for_http_localhost() {
         "plain http only for localhost"
     );
 }
+
+#[tokio::test]
+async fn signed_in_pages_show_tab_bar_with_current_tab() {
+    let t = test_app();
+    let (_, cookie) = signed_in(&t.store);
+    for (path, current) in [
+        ("/", "/"),
+        ("/sessions", "/sessions"),
+        ("/bows", "/bows"),
+        ("/account", "/account"),
+    ] {
+        let (st, _, body) = send(&t.app, get(path, Some(&cookie))).await;
+        assert_eq!(st, StatusCode::OK, "{path}");
+        assert!(!body.contains("<details"), "no hidden menu on {path}");
+        for link in ["/", "/sessions", "/bows", "/account"] {
+            assert!(
+                body.contains(&format!(r#"href="{link}""#)),
+                "{path} links to {link}"
+            );
+        }
+        assert!(
+            body.contains(&format!(r#"href="{current}" aria-current="page""#)),
+            "{path}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_out_pages_have_no_tab_bar() {
+    let t = test_app();
+    let (_, _, body) = send(&t.app, get("/signin", None)).await;
+    assert!(!body.contains(r#"href="/sessions""#));
+}

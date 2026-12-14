@@ -13,10 +13,11 @@ async fn create_and_list_bow() {
     let (user, cookie) = signed_in(&t.store);
     let (st, h, _) = send(&t.app, post_form("/bows", Some(&cookie), COMPOUND)).await;
     assert_eq!(st, StatusCode::SEE_OTHER);
-    assert_eq!(location(&h), "/bows");
     let bows = t.store.bows(user).unwrap();
     assert_eq!(bows.len(), 1);
     let b = &bows[0];
+    // Straight to logging a session with the new bow.
+    assert_eq!(location(&h), format!("/?bow={}", id_hex(b.id)));
     assert_eq!(b.name, "Hoyt");
     assert_eq!(b.params.bow_type, BowType::Compound);
     assert_eq!(
@@ -159,4 +160,48 @@ async fn bows_require_login() {
     let (st, h, _) = send(&t.app, get("/bows", None)).await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(location(&h), "/signin");
+}
+
+#[tokio::test]
+async fn new_bow_is_preselected_on_log_screen() {
+    let t = test_app();
+    let (user, cookie) = signed_in(&t.store);
+    send(
+        &t.app,
+        post_form(
+            "/bows",
+            Some(&cookie),
+            "name=Aaa&bow_type=recurve&peak_lb=30",
+        ),
+    )
+    .await;
+    let (_, h, _) = send(
+        &t.app,
+        post_form(
+            "/bows",
+            Some(&cookie),
+            "name=Zzz&bow_type=recurve&peak_lb=40",
+        ),
+    )
+    .await;
+    let zzz = t
+        .store
+        .bows(user)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.name == "Zzz")
+        .unwrap();
+    let (st, _, body) = send(&t.app, get(location(&h), Some(&cookie))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        body.contains(&format!(r#"value="{}" selected"#, id_hex(zzz.id))),
+        "{body}"
+    );
+    // An unknown or foreign bow id in the query is ignored.
+    let (st, _, _) = send(
+        &t.app,
+        get("/?bow=00000000000000000000000000000001", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 }

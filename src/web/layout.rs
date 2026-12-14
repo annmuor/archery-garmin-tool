@@ -2,32 +2,43 @@
 
 use maud::{DOCTYPE, Html, html};
 
-/// Full HTML page. `nav` shows the signed-in menu.
-pub fn page(title: &str, nav: bool, body: Html) -> Html {
+/// Which tab of the signed-in tab bar is current; `None` hides the bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    None,
+    Log,
+    Sessions,
+    Bows,
+    Account,
+}
+
+const TABS: [(Nav, &str, &str); 4] = [
+    (Nav::Log, "/", "Log"),
+    (Nav::Sessions, "/sessions", "Sessions"),
+    (Nav::Bows, "/bows", "Bows"),
+    (Nav::Account, "/account", "Account"),
+];
+
+/// Full HTML page with the tab bar when signed in.
+pub fn page(title: &str, nav: Nav, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover";
                 title { (title) " · Archery Journal" }
                 link rel="stylesheet" href="/static/app.css";
                 script src="/static/app.js" defer {}
             }
             body {
-                header {
-                    a.brand href="/" { "Archery Journal" }
-                    @if nav {
-                        details.menu {
-                            summary aria-label="Menu" { "☰" }
-                            nav {
-                                a href="/" { "Log session" }
-                                a href="/sessions" { "Sessions" }
-                                a href="/bows" { "Bows" }
-                                a href="/account" { "Account" }
-                                form method="post" action="/signout" {
-                                    button type="submit" { "Sign out" }
-                                }
+                @if nav != Nav::None {
+                    nav.tabs aria-label="Main" {
+                        @for (tab, href, label) in TABS {
+                            @if tab == nav {
+                                a href=(href) aria-current="page" { (label) }
+                            } @else {
+                                a href=(href) { (label) }
                             }
                         }
                     }

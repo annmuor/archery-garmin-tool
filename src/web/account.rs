@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use maud::{Html, html};
 use serde::Deserialize;
 
-use super::{AppError, AppState, CurrentUser, LOGIN_COOKIE, page, set_cookie};
+use super::{AppError, AppState, CurrentUser, LOGIN_COOKIE, Nav, page, set_cookie};
 
 pub async fn show(
     State(state): State<AppState>,
@@ -16,7 +16,7 @@ pub async fn show(
     let n = state.store.credential_ids(user)?.len();
     Ok(page(
         "Account",
-        true,
+        Nav::Account,
         html! {
             h1 { "Account" }
             p { (n) @if n == 1 { " passkey" } @else { " passkeys" } " can sign in to this account." }

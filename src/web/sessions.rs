@@ -8,7 +8,7 @@ use chrono::{DateTime, NaiveDateTime};
 use maud::{Html, html};
 use serde::Deserialize;
 
-use super::{AppError, AppState, CurrentUser, now_unix, page};
+use super::{AppError, AppState, CurrentUser, Nav, now_unix, page};
 use crate::calc::compute;
 use crate::export::local_start;
 use crate::fit::FitActivity;
@@ -119,7 +119,7 @@ fn log_form(bows: &[Bow], selected: Option<Id>, f: &SessionForm, error: Option<&
     let is_chip = END_SIZES.iter().any(|n| n.to_string() == end_size);
     page(
         "Log session",
-        true,
+        Nav::Log,
         html! {
             h1 { "Log session" }
             @if bows.is_empty() {
@@ -182,11 +182,22 @@ fn bows_and_last(state: &AppState, user: Id) -> Result<(Vec<Bow>, Option<Id>), A
     Ok((bows, last))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct HomeQuery {
+    bow: String,
+}
+
 pub async fn home(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    Query(q): Query<HomeQuery>,
 ) -> Result<Html, AppError> {
     let (bows, last) = bows_and_last(&state, user)?;
+    // `?bow=` (e.g. right after adding a bow) wins if it is one of the user's.
+    let last = parse_id(&q.bow)
+        .filter(|id| bows.iter().any(|b| b.id == *id))
+        .or(last);
     let now = DateTime::from_timestamp(now_unix(), 0).unwrap_or_default();
     let f = SessionForm {
         start: now.format("%Y-%m-%dT%H:%M").to_string(),
@@ -257,7 +268,7 @@ pub async fn detail(
     let pending = pending_count(&state, user)?;
     Ok(page(
         "Session",
-        true,
+        Nav::Sessions,
         html! {
             h1 { (s.bow_name) " · " (s.shots) " shots" }
             p.hint { (local_start(&s).format("%a %-d %b %Y, %H:%M")) " · " (s.duration_s / 60) " min · ends of " (s.end_size) }
@@ -307,7 +318,7 @@ pub async fn list(
         .collect();
     Ok(page(
         "Sessions",
-        true,
+        Nav::Sessions,
         html! {
             h1 { "Sessions" }
             p.chips {
