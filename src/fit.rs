@@ -1,7 +1,7 @@
 //! Minimal FIT activity encoder.
 //!
 //! Writes just enough messages for Garmin Connect to import a manual
-//! "training" activity carrying total calories. Output is deterministic.
+//! "archery" activity carrying total calories. Output is deterministic.
 
 /// Seconds between the Unix epoch and the FIT epoch (1989-12-31T00:00:00Z).
 pub const FIT_EPOCH_UNIX: i64 = 631_065_600;
@@ -23,7 +23,8 @@ const MSG_RECORD: u16 = 20;
 const MSG_EVENT: u16 = 21;
 const MSG_ACTIVITY: u16 = 34;
 
-const SPORT_TRAINING: u8 = 10;
+/// FIT SDK 21.200+; Garmin Connect shows it as "Archery".
+const SPORT_ARCHERY: u8 = 79;
 const SUB_SPORT_GENERIC: u8 = 0;
 const MANUFACTURER_DEVELOPMENT: u16 = 255;
 
@@ -199,7 +200,7 @@ pub fn encode(a: &FitActivity) -> Vec<u8> {
             (7, F::U32(ms)),
             (8, F::U32(ms)),
             (11, F::U16(a.kcal)),
-            (25, F::Enum(SPORT_TRAINING)),
+            (25, F::Enum(SPORT_ARCHERY)),
             (39, F::Enum(SUB_SPORT_GENERIC)),
         ],
     );
@@ -210,7 +211,7 @@ pub fn encode(a: &FitActivity) -> Vec<u8> {
             (0, F::Enum(8)), // session
             (1, F::Enum(1)), // stop
             (2, F::U32(t0)),
-            (5, F::Enum(SPORT_TRAINING)),
+            (5, F::Enum(SPORT_ARCHERY)),
             (6, F::Enum(SUB_SPORT_GENERIC)),
             (7, F::U32(ms)),
             (8, F::U32(ms)),
@@ -346,7 +347,7 @@ mod tests {
         );
         assert_eq!(
             field(&recs, MesgNum::Session, "sport"),
-            Value::String("training".into())
+            Value::String("archery".into())
         );
         assert_eq!(
             field(&recs, MesgNum::Session, "total_elapsed_time"),

@@ -212,7 +212,7 @@ A hand-written minimal FIT encoder (Rust FIT crates are read-oriented). It write
 - `file_id`: type = activity; manufacturer = development (255); the creation time
 - `event` timer start, then `record` messages at the start and the end
 - `event` timer stop
-- `lap` and `session`: sport = training (10), sub_sport = generic, start time,
+- `lap` and `session`: sport = archery (79, FIT SDK 21.200+), sub_sport = generic, start time,
   total elapsed and timer time = duration, **total_calories = kcal**
 - `activity`: timestamp, local_timestamp from the stored UTC offset,
   num_sessions = 1
@@ -235,6 +235,12 @@ File name: `archery-YYYYMMDD-HHMM.fit`.
 
 If the minimal file is rejected, add fields (device_info, more records) until it
 is accepted.
+
+**Gate result (2026-12-14): passed.** Garmin Connect accepted the minimal file,
+showed total_calories as given (21 / 17 kcal), the duration and the local start
+time correctly, added the calories to the daily total, and flagged a re-import as
+a duplicate. sport = training showed as "Strength Training"; sport = 79 shows as
+"Archery", so the encoder uses 79.
 
 **This step is a go/no-go gate.** The app's screens are planned only after the
 real import shows the calories being added. The user has tested custom activities

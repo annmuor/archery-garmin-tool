@@ -17,7 +17,7 @@
 - Brace height constant per type: recurve 8.5", compound 7". Defaults: draw length 28", hold time 15 s.
 - For recurve the holding weight equals the peak weight (any separately supplied holding weight is ignored).
 - kcal shown and written to FIT is rounded to a whole number.
-- FIT: sport = training (10), sub_sport = generic (0), manufacturer = development (255), file type = activity (4).
+- FIT: sport = archery (79; was training (10) until the gate showed it as Strength Training), sub_sport = generic (0), manufacturer = development (255), file type = activity (4).
 - FIT file is deterministic: same input gives the same bytes. `time_created` = session created time; serial number from the session id.
 - No personal data anywhere: no names, no body weight.
 
