@@ -22,15 +22,21 @@ calories. The app adds **only the bow work** on top.
   calculated calories.
 - Show training-load figures that archers understand.
 - Store no personal data: no email, no name, no body weight, no Garmin
-  credentials.
+  credentials. (Since the
+  [2026-12-23 auto-upload design](2026-12-23-garmin-auto-upload-design.md):
+  no Garmin password; an opted-in account's Garmin token is stored encrypted
+  under its passkey.)
 - One Rust binary with an embedded key-value database. Copy one file and run it.
 
 ## Non-goals
 
-- Direct sync with Garmin. There is no official third-party upload API.
-  Unofficial endpoints need the user's Garmin password and break Garmin's terms,
-  so they are ruled out. Garmin Connect's partner program might be added later as
-  another export backend; it is not part of this design.
+- ~~Direct sync with Garmin.~~ **Superseded** by the
+  [2026-12-23 auto-upload design](2026-12-23-garmin-auto-upload-design.md),
+  which adds opt-in upload with the password never stored and the token
+  encrypted under the passkey. Original text: There is no official third-party
+  upload API. Unofficial endpoints need the user's Garmin password and break
+  Garmin's terms, so they are ruled out. Garmin Connect's partner program might
+  be added later as another export backend; it is not part of this design.
 - Login with Garmin (it needs Garmin business-program approval, and it is
   pointless without upload access).
 - Offline logging. The range has mobile signal; an offline queue can be added
@@ -57,7 +63,9 @@ How sessions get into Garmin:
 3. Connect IQ on-watch app: a different project (Monkey C), not a web app.
 
 Unofficial Garmin endpoints were rejected (password handling, terms of service,
-fragility).
+fragility). **Superseded** by the
+[2026-12-23 auto-upload design](2026-12-23-garmin-auto-upload-design.md): the
+owner reversed this as an opt-in per account.
 
 Authentication:
 1. **Passkeys (chosen).** The server stores only a random user id and public

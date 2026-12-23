@@ -60,6 +60,26 @@ pub fn test_app_fake() -> (TestApp, Arc<FakeGarmin>) {
     (test_app_with(fake.clone()), fake)
 }
 
+/// Like [`test_app_fake`], but the upload worker retries with zero backoff.
+pub fn test_app_fake_fast() -> (TestApp, Arc<FakeGarmin>) {
+    let fake = Arc::new(FakeGarmin::new());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = Store::open(file.path()).unwrap();
+    let mut state = web::new_state_with(store.clone(), ORIGIN, INVITE, fake.clone()).unwrap();
+    state.uploader = web::Uploader::new(
+        store.clone(),
+        fake.clone(),
+        vec![std::time::Duration::ZERO, std::time::Duration::ZERO],
+    );
+    let t = TestApp {
+        app: web::app(state.clone()),
+        store,
+        state,
+        _file: file,
+    };
+    (t, fake)
+}
+
 /// Creates a user and a login; returns the id and a `Cookie` header value.
 pub fn signed_in(store: &Store) -> (Id, String) {
     let user = store.create_user(0).unwrap();
@@ -288,7 +308,18 @@ pub async fn unlocked(
     token: &mut impl AuthenticatorBackend,
     cred_id: &[u8],
 ) -> (String, String) {
-    let (headers, opts) = unlock_start(t, a, "connect").await;
+    unlocked_for(t, a, token, cred_id, "connect").await
+}
+
+/// Like [`unlocked`] with the given purpose (`connect` or `use`).
+pub async fn unlocked_for(
+    t: &TestApp,
+    a: &Account,
+    token: &mut impl AuthenticatorBackend,
+    cred_id: &[u8],
+    purpose: &str,
+) -> (String, String) {
+    let (headers, opts) = unlock_start(t, a, purpose).await;
     let cer = headers.get("cookie").unwrap().to_str().unwrap();
     let cookies = format!("{}; {cer}", a.login);
     (cookies, sign(token, &opts, cred_id))

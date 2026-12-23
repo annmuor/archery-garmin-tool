@@ -2,17 +2,20 @@
 
 use axum::Form;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
 use chrono::{DateTime, NaiveDateTime};
 use maud::{Html, html};
 use serde::Deserialize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::{AppError, AppState, CurrentUser, Nav, now_unix, page};
+use super::auth::{ceremony_clear_cookie, verify_unlock};
+use super::{AppError, AppState, CurrentUser, Job, Nav, now_unix, page};
 use crate::calc::compute;
 use crate::export::local_start;
 use crate::fit::FitActivity;
-use crate::model::{Bow, Id, Session, id_hex, new_id, parse_id};
+use crate::model::{Bow, GarminStatus, Id, NotSentReason, Session, id_hex, new_id, parse_id};
+use crate::vault::{self, Dek};
 
 const END_SIZES: [u32; 3] = [3, 6, 12];
 const MAX_OFFSET_MIN: i32 = 14 * 60;
@@ -28,6 +31,10 @@ pub struct SessionForm {
     pub end_size_custom: String,
     pub shots: String,
     pub duration_min: String,
+    /// Passkey assertion (JSON) from the unlock for Garmin; empty if none.
+    pub unlock: String,
+    /// The unlock's PRF output (base64url); empty if none. Key material.
+    pub prf: String,
 }
 
 fn fmt_num(v: f64) -> String {
@@ -106,7 +113,15 @@ fn parse_form(state: &AppState, user: Id, f: &SessionForm) -> Result<Parsed, Str
     })
 }
 
-fn log_form(bows: &[Bow], selected: Option<Id>, f: &SessionForm, error: Option<&str>) -> Html {
+/// `garmin`: the user has a working Garmin connection, so saving also asks
+/// for a passkey tap and sends the session.
+fn log_form(
+    bows: &[Bow],
+    selected: Option<Id>,
+    f: &SessionForm,
+    error: Option<&str>,
+    garmin: bool,
+) -> Html {
     let selected = selected.or_else(|| bows.first().map(|b| b.id));
     let sel_bow = bows.iter().find(|b| Some(b.id) == selected);
     let end_size: String = if f.end_size.is_empty() {
@@ -126,7 +141,7 @@ fn log_form(bows: &[Bow], selected: Option<Id>, f: &SessionForm, error: Option<&
                 p { "Add a bow first; sessions are calculated from its profile." }
                 a.button.primary href="/bows/new" { "Add bow" }
             } @else {
-                form method="post" action="/sessions" data-session-form {
+                form method="post" action="/sessions" data-session-form data-garmin[garmin] {
                     p role="alert" { @if let Some(e) = error { (e) } }
                     label for="bow_id" { "Bow" }
                     select #bow_id name="bow_id" {
@@ -162,6 +177,12 @@ fn log_form(bows: &[Bow], selected: Option<Id>, f: &SessionForm, error: Option<&
                     input #duration_min name="duration_min" inputmode="numeric" value=(f.duration_min) placeholder="1 per shot";
 
                     p.preview data-preview aria-live="polite" { "" }
+                    @if garmin {
+                        // Filled by app.js right before submitting; never echoed back.
+                        input type="hidden" name="unlock" value="";
+                        input type="hidden" name="prf" value="";
+                        p.hint { "Saving also sends to Garmin (passkey tap)." }
+                    }
                     button.primary type="submit" { "Save" }
                 }
             }
@@ -204,24 +225,142 @@ pub async fn home(
         utc_offset_min: "0".into(),
         ..Default::default()
     };
-    Ok(log_form(&bows, last, &f, None))
+    Ok(log_form(
+        &bows,
+        last,
+        &f,
+        None,
+        garmin_usable(&state, user)?,
+    ))
+}
+
+/// Connected to Garmin and not flagged as signed out.
+fn garmin_usable(state: &AppState, user: Id) -> Result<bool, AppError> {
+    Ok(state
+        .store
+        .garmin(user)?
+        .is_some_and(|r| !r.needs_reconnect))
+}
+
+/// The Garmin data key from a form's unlock, or why there is none.
+fn unlock_dek(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Id,
+    unlock: &str,
+    prf: &str,
+) -> Result<Dek, NotSentReason> {
+    // Verified first even when it can't be used: the ceremony is single use.
+    let unlocked = (!unlock.is_empty() || !prf.is_empty())
+        .then(|| verify_unlock(state, headers, user, unlock, prf));
+    let rec = match state.store.garmin(user) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(NotSentReason::NeedsReconnect),
+        Err(_) => {
+            tracing::error!("garmin: could not read the connection");
+            return Err(NotSentReason::GaveUp);
+        }
+    };
+    if rec.needs_reconnect {
+        return Err(NotSentReason::NeedsReconnect);
+    }
+    let unlocked = match unlocked {
+        None => return Err(NotSentReason::NoUnlock),
+        Some(Err(_)) => {
+            tracing::info!("garmin: unlock not accepted");
+            return Err(NotSentReason::NoUnlock);
+        }
+        Some(Ok(u)) => u,
+    };
+    let wrap = match state.store.garmin_wrap(user, &unlocked.cred_id) {
+        Ok(Some(w)) => w,
+        Ok(None) => return Err(NotSentReason::PasskeyNotLinked),
+        Err(_) => {
+            tracing::error!("garmin: could not read the key wrap");
+            return Err(NotSentReason::GaveUp);
+        }
+    };
+    vault::unwrap_dek(&unlocked.prf, user, &unlocked.cred_id, &wrap)
+        .ok_or(NotSentReason::PasskeyNotLinked)
+}
+
+/// Unlocks the Garmin key with the passkey assertion and PRF output from a
+/// form and queues the upload of `session`. Never fails: the outcome is the
+/// returned status, which is also stored on the session (`Sending` is stored
+/// before the job is queued, so the worker's result is never overwritten).
+pub fn start_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: Id,
+    session: Id,
+    unlock: &str,
+    prf: &str,
+) -> GarminStatus {
+    let st = match unlock_dek(state, headers, user, unlock, prf) {
+        Ok(dek) => {
+            let sending = GarminStatus::Sending {
+                since_unix: now_unix(),
+            };
+            match state.store.set_session_garmin(user, session, &sending) {
+                Ok(true) => {
+                    state.uploader.enqueue(Job { user, session, dek });
+                    return sending;
+                }
+                // The session is gone; there is nothing to send or mark.
+                Ok(false) => return sending,
+                Err(_) => {
+                    tracing::error!("garmin: could not mark the session sending");
+                    GarminStatus::NotSent {
+                        reason: NotSentReason::GaveUp,
+                    }
+                }
+            }
+        }
+        Err(reason) => GarminStatus::NotSent { reason },
+    };
+    if state.store.set_session_garmin(user, session, &st).is_err() {
+        tracing::error!("garmin: could not save the session status");
+    }
+    st
+}
+
+/// Adds the clearing of the (single-use) unlock ceremony cookie when the
+/// request carried an unlock.
+fn clear_ceremony(state: &AppState, had_unlock: bool, resp: impl IntoResponse) -> Response {
+    if had_unlock {
+        (
+            AppendHeaders([(header::SET_COOKIE, ceremony_clear_cookie(state))]),
+            resp,
+        )
+            .into_response()
+    } else {
+        resp.into_response()
+    }
 }
 
 pub async fn create(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Form(f): Form<SessionForm>,
+    headers: HeaderMap,
+    Form(mut f): Form<SessionForm>,
 ) -> Result<Response, AppError> {
+    let unlock = std::mem::take(&mut f.unlock);
+    let prf = Zeroizing::new(std::mem::take(&mut f.prf));
+    let had_unlock = !unlock.is_empty() || !prf.is_empty();
     let p = match parse_form(&state, user, &f) {
         Ok(p) => p,
         Err(e) => {
             let bows = state.store.bows(user)?;
             let selected = parse_id(&f.bow_id);
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                log_form(&bows, selected, &f, Some(&e)),
-            )
-                .into_response());
+            let garmin = garmin_usable(&state, user)?;
+            return Ok(clear_ceremony(
+                &state,
+                had_unlock,
+                (
+                    StatusCode::BAD_REQUEST,
+                    log_form(&bows, selected, &f, Some(&e), garmin),
+                ),
+            ));
         }
     };
     let now = now_unix();
@@ -241,7 +380,72 @@ pub async fn create(
         garmin: None,
     };
     state.store.add_session(user, &session, p.end_size)?;
-    Ok(Redirect::to(&format!("/sessions/{}", id_hex(session.id))).into_response())
+    // The session is saved; nothing about Garmin may fail the request now.
+    match state.store.garmin(user) {
+        Ok(Some(_)) => {
+            start_upload(&state, &headers, user, session.id, &unlock, &prf);
+        }
+        Ok(None) => {}
+        Err(_) => tracing::error!("garmin: could not start upload"),
+    }
+    let to = Redirect::to(&format!("/sessions/{}", id_hex(session.id)));
+    Ok(clear_ceremony(&state, had_unlock, to))
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct UnlockForm {
+    #[serde(default)]
+    unlock: String,
+    #[serde(default)]
+    prf: String,
+}
+
+/// Sessions that may be (re)sent: not sent, or logged before connecting.
+fn can_send(st: &Option<GarminStatus>) -> bool {
+    matches!(st, None | Some(GarminStatus::NotSent { .. }))
+}
+
+/// `POST /sessions/{id}/garmin` with `{unlock, prf}`: the "Send to Garmin"
+/// button. Redirects to the session page whatever the outcome.
+pub async fn send_to_garmin(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Form(f): Form<UnlockForm>,
+) -> Result<Response, AppError> {
+    let s = owned_session(&state, user, &id)?;
+    let had_unlock = !f.unlock.is_empty() || !f.prf.is_empty();
+    if can_send(&s.garmin) && state.store.garmin(user)?.is_some() {
+        start_upload(&state, &headers, user, s.id, &f.unlock, &f.prf);
+    }
+    drop(f);
+    let to = Redirect::to(&format!("/sessions/{}", id_hex(s.id)));
+    Ok(clear_ceremony(&state, had_unlock, to))
+}
+
+fn garmin_chip(st: &GarminStatus) -> Html {
+    html! {
+        @match st {
+            GarminStatus::Sent { .. } => span.badge.sent { "Sent to Garmin" },
+            GarminStatus::Sending { .. } => span.badge { "Sending…" },
+            GarminStatus::NotSent { .. } => span.badge.warn { "Not sent" },
+        }
+    }
+}
+
+fn not_sent_hint(st: &GarminStatus) -> Option<&'static str> {
+    match st {
+        GarminStatus::NotSent {
+            reason: NotSentReason::PasskeyNotLinked,
+        } => Some(
+            "This passkey isn't linked to Garmin. Reconnect Garmin from this device on the account page.",
+        ),
+        GarminStatus::NotSent {
+            reason: NotSentReason::NeedsReconnect,
+        } => Some("Garmin signed you out — reconnect on the account page."),
+        _ => None,
+    }
 }
 
 fn owned_session(state: &AppState, user: Id, id: &str) -> Result<Session, AppError> {
@@ -267,6 +471,7 @@ pub async fn detail(
     let r = &s.result;
     let base = format!("/sessions/{}", id_hex(s.id));
     let pending = pending_count(&state, user)?;
+    let send = garmin_usable(&state, user)? && can_send(&s.garmin);
     Ok(page(
         "Session",
         Nav::Sessions,
@@ -278,6 +483,18 @@ pub async fn detail(
                 div { (fmt_num(r.total_drawn_lb)) " lb drawn" }
                 div { "hold " (fmt_num(r.hold_seconds)) " s @ " (fmt_num(r.holding_lb)) " lb" }
                 div { "rig " (fmt_num(r.hold_seconds)) " s @ " (fmt_num(r.rig_kg)) " kg" }
+            }
+            @if let Some(g) = &s.garmin {
+                p { (garmin_chip(g)) }
+                @if let Some(h) = not_sent_hint(g) { p.hint { (h) } }
+            }
+            @if send {
+                form method="post" action={ (base) "/garmin" } data-garmin="send" {
+                    input type="hidden" name="unlock" value="";
+                    input type="hidden" name="prf" value="";
+                    button.primary type="submit" { "Send to Garmin" }
+                    p role="alert" {}
+                }
             }
             a.button.primary href={ (base) "/fit" } download { "Download .FIT" }
             p.hint {
@@ -332,7 +549,8 @@ pub async fn list(
                     li { a href={ "/sessions/" (id_hex(s.id)) } {
                         span {
                             (local_start(s).format("%-d %b %Y %H:%M")) " · " (s.bow_name)
-                            @if s.exported_unix.is_none() { " " span.badge { "not in Garmin" } }
+                            @if let Some(g) = &s.garmin { " " (garmin_chip(g)) }
+                            @else if s.exported_unix.is_none() { " " span.badge { "not in Garmin" } }
                         }
                         span.meta { (s.shots) " shots · " (s.result.kcal) " kcal" }
                     } }

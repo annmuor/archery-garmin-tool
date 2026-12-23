@@ -281,6 +281,7 @@ pub fn app(state: AppState) -> Router {
         .route("/sessions/{id}/delete", post(sessions::delete))
         .route("/export/pending.zip", get(sessions::download_pending))
         .route("/sessions/{id}/exported", post(sessions::set_exported))
+        .route("/sessions/{id}/garmin", post(sessions::send_to_garmin))
         .route("/signin", get(signin_page))
         .route("/signout", post(signout))
         .route("/signup", get(auth::signup_page))

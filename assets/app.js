@@ -194,6 +194,47 @@ for (const form of document.querySelectorAll('[data-garmin-connect]')) {
   });
 }
 
+// ---------- Garmin unlock on save, and "Send to Garmin" ----------
+
+// The log form (data-garmin, connected users) and the Send button
+// (data-garmin="send") ask for a passkey tap, put the unlock in the hidden
+// fields and submit. On the log form a failed or cancelled tap still saves
+// (the session shows "Not sent"); the Send button just shows the error.
+for (const form of document.querySelectorAll('form[data-garmin]')) {
+  const sendOnly = form.dataset.garmin === 'send';
+  const alert = form.querySelector('[role=alert]');
+  const buttons = form.querySelectorAll('button[type=submit]');
+  let busy = false;
+  const idle = () => {
+    busy = false;
+    buttons.forEach((b) => { b.disabled = false; });
+  };
+  // Coming back with the browser's Back button must not leave it stuck.
+  window.addEventListener('pageshow', idle);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    buttons.forEach((b) => { b.disabled = true; });
+    if (alert) alert.textContent = '';
+    form.unlock.value = '';
+    form.prf.value = '';
+    try {
+      if (!window.PublicKeyCredential) throw new Error('This browser does not support passkeys.');
+      const u = await unlock('use');
+      form.unlock.value = u.assertion;
+      form.prf.value = u.prf;
+    } catch (err) {
+      if (sendOnly) {
+        if (alert) alert.textContent = friendly(err);
+        idle();
+        return;
+      }
+    }
+    form.submit();
+  });
+}
+
 // ---------- bow form ----------
 
 const num = (v) => {

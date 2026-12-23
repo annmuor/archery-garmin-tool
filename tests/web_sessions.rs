@@ -343,3 +343,77 @@ async fn home_selects_last_used_bow() {
     assert!(body.contains(&sel), "{body}");
     assert!(!body.contains(&format!(r#"value="{}" selected"#, id_hex(first))));
 }
+
+#[tokio::test]
+async fn detail_and_list_show_chips() {
+    use archery_journal::model::{GarminStatus, NotSentReason};
+    use archery_journal::store::GarminRec;
+    use archery_journal::vault;
+
+    let t = test_app();
+    let (user, cookie) = signed_in(&t.store);
+    let bow = make_bow(&t, &cookie, COMPOUND).await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (_, h, _) = send(
+            &t.app,
+            post_form("/sessions", Some(&cookie), &session_form(bow, "")),
+        )
+        .await;
+        let id = location(&h).trim_start_matches("/sessions/").to_string();
+        ids.push(archery_journal::model::parse_id(&id).unwrap());
+    }
+    // Not connected: no Garmin status and no Send button.
+    let page = |id: Id| format!("/sessions/{}", id_hex(id));
+    let (_, _, body) = send(&t.app, get(&page(ids[0]), Some(&cookie))).await;
+    assert!(!body.contains("Send to Garmin"), "{body}");
+    assert!(!body.contains("Not sent"), "{body}");
+
+    let dek = vault::new_dek();
+    let rec = GarminRec {
+        blob: vault::seal_blob(&dek, user, b"{}"),
+        needs_reconnect: false,
+        connected_unix: 0,
+    };
+    let wrap = vault::wrap_dek(&FAKE_PRF, user, b"cred", &dek);
+    t.store
+        .put_garmin(user, &rec, &[(b"cred".to_vec(), wrap)])
+        .unwrap();
+    let statuses = [
+        GarminStatus::Sent {
+            at_unix: 1_797_237_000,
+            activity_id: Some("1".into()),
+        },
+        GarminStatus::Sending { since_unix: 1 },
+        GarminStatus::NotSent {
+            reason: NotSentReason::NeedsReconnect,
+        },
+    ];
+    for (id, st) in ids.iter().zip(&statuses) {
+        assert!(t.store.set_session_garmin(user, *id, st).unwrap());
+    }
+
+    let (_, _, body) = send(&t.app, get("/sessions", Some(&cookie))).await;
+    assert!(body.contains("Sent to Garmin"), "{body}");
+    assert!(body.contains("Sending…"), "{body}");
+    assert!(body.contains("Not sent"), "{body}");
+
+    let (_, _, body) = send(&t.app, get(&page(ids[0]), Some(&cookie))).await;
+    assert!(body.contains("Sent to Garmin"), "{body}");
+    assert!(!body.contains(">Send to Garmin<"), "{body}");
+    let (_, _, body) = send(&t.app, get(&page(ids[1]), Some(&cookie))).await;
+    assert!(body.contains("Sending…"), "{body}");
+    assert!(!body.contains(">Send to Garmin<"), "{body}");
+    let (_, _, body) = send(&t.app, get(&page(ids[2]), Some(&cookie))).await;
+    assert!(body.contains("Not sent"), "{body}");
+    assert!(
+        body.contains("Garmin signed you out — reconnect on the account page."),
+        "{body}"
+    );
+    assert!(body.contains(">Send to Garmin<"), "{body}");
+    assert!(body.contains("data-garmin"), "{body}");
+    // Logged before connecting (no status): can still be sent.
+    let (_, _, body) = send(&t.app, get(&page(ids[3]), Some(&cookie))).await;
+    assert!(body.contains(">Send to Garmin<"), "{body}");
+    assert!(!body.contains("Not sent"), "{body}");
+}

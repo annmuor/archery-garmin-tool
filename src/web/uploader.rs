@@ -116,12 +116,19 @@ pub fn prepare_store(store: &Store) -> Result<usize, StoreError> {
 enum End {
     /// Write this status on the session.
     Status(GarminStatus),
-    /// Write nothing: the connection, user or session is gone.
+    /// Write nothing: the session is gone.
     Drop,
 }
 
 fn not_sent(reason: NotSentReason) -> End {
     End::Status(GarminStatus::NotSent { reason })
+}
+
+/// The Garmin record is gone (disconnected, or the user was deleted). The
+/// session, if it still exists, must not stay "Sending"; writing the status
+/// never recreates a deleted session.
+fn disconnected() -> End {
+    not_sent(NotSentReason::Interrupted)
 }
 
 /// Runs one job to completion (all attempts). The DEK is dropped on return.
@@ -136,7 +143,7 @@ pub(crate) async fn run_job(store: &Store, garmin: &dyn GarminApi, backoff: &[Du
     };
     drop(dek);
     match end {
-        End::Drop => tracing::info!("garmin upload: dropped (disconnected or deleted)"),
+        End::Drop => tracing::info!("garmin upload: dropped (session deleted)"),
         End::Status(st) => {
             match &st {
                 GarminStatus::Sent { .. } => tracing::info!("garmin upload: sent"),
@@ -148,7 +155,10 @@ pub(crate) async fn run_job(store: &Store, garmin: &dyn GarminApi, backoff: &[Du
                     NotSentReason::PasskeyNotLinked => {
                         tracing::warn!("garmin upload: key does not open the stored sign-in")
                     }
-                    _ => {}
+                    NotSentReason::Interrupted => {
+                        tracing::info!("garmin upload: stopped (disconnected or deleted)")
+                    }
+                    NotSentReason::NoUnlock => {}
                 },
                 GarminStatus::Sending { .. } => {}
             }
@@ -186,7 +196,7 @@ async fn attempts(
     loop {
         // Reloaded every attempt: the user may disconnect during a backoff.
         let Some(rec) = store.garmin(user)? else {
-            return Ok(End::Drop);
+            return Ok(disconnected());
         };
         if rec.needs_reconnect {
             return Ok(not_sent(NotSentReason::NeedsReconnect));
@@ -206,7 +216,7 @@ async fn attempts(
                         serde_json::to_vec(&fresh).expect("tokens serialise to JSON"),
                     );
                     if !store.update_garmin_blob(user, &vault::seal_blob(dek, user, &plain))? {
-                        return Ok(End::Drop);
+                        return Ok(disconnected());
                     }
                     tokens = fresh;
                     force_refresh = false;
@@ -246,7 +256,7 @@ fn reconnect(store: &Store, user: Id) -> Result<End, StoreError> {
     if store.set_garmin_needs_reconnect(user)? {
         Ok(not_sent(NotSentReason::NeedsReconnect))
     } else {
-        Ok(End::Drop)
+        Ok(disconnected())
     }
 }
 
@@ -553,7 +563,8 @@ mod tests {
         e.run().await;
         assert!(e.store.garmin(e.user).unwrap().is_none());
         assert!(e.fake.uploads().is_empty());
-        assert_eq!(e.status(), e.session.garmin);
+        // Not left "Sending" forever.
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
     }
 
     #[tokio::test]
@@ -609,7 +620,7 @@ mod tests {
         assert_eq!(e.fake.refreshes().len(), 1);
         assert!(e.fake.uploads().is_empty());
         assert!(e.store.garmin(e.user).unwrap().is_none());
-        assert_eq!(e.status(), e.session.garmin);
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
     }
 
     #[tokio::test]

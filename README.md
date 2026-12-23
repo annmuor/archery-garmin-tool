@@ -8,8 +8,10 @@ of what the watch already counted. The activity shows as "Archery".
 
 - One Rust binary, one embedded database file (`redb`); CSS and JS are built in.
 - Sign-in with passkeys only. Sign-up needs an invite code.
-- No personal data: no email, name, body weight or Garmin credentials. The
-  server stores a random user id, passkey public keys, bows and sessions.
+- No personal data: no email, name, body weight or Garmin password. If you turn
+  on auto-upload, the Garmin sign-in token is stored encrypted with your passkey
+  and is readable only while you save. The server stores a random user id,
+  passkey public keys, bows and sessions.
 
 Design: `docs/superpowers/specs/2026-12-14-archery-journal-design.md`.
 
@@ -72,6 +74,27 @@ it while running only if your filesystem supports atomic snapshots.
 3. Download the `.fit` file (or "Download all pending" as a zip) and import it at
    Garmin Connect → Import Data. Importing the same session twice is rejected
    as a duplicate by Garmin.
+
+## Garmin auto-upload
+
+Optional, per account: on the account page, "Connect Garmin" signs in to Garmin
+once (email, password and, if Garmin asks, a 2FA code). The password is not
+stored. The resulting sign-in token is encrypted with a key that only your
+passkey can produce, so the passkey must support the WebAuthn PRF extension.
+Passkeys or browsers without PRF keep the manual `.fit` download.
+
+After that, every Save on the log form asks for a passkey tap, and the session
+is sent to Garmin Connect in the background. The session page shows "Sent to
+Garmin", "Sending…" or "Not sent". If you cancel the tap the session is still
+saved, and the session page offers a "Send to Garmin" button. This uses
+Garmin's unofficial mobile-app sign-in, which may break Garmin's terms; it is
+opt-in for that reason.
+
+Outbound Garmin traffic honours the usual proxy variables: set `HTTPS_PROXY`
+or `ALL_PROXY` (including `socks5://` / `socks5h://` URLs) in the server's
+environment to route it through a proxy.
+
+Design: `docs/superpowers/specs/2026-12-23-garmin-auto-upload-design.md`.
 
 ## The calculation
 

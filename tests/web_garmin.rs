@@ -447,3 +447,321 @@ async fn account_page_states() {
     assert!(body.contains("data-garmin-connect"), "{body}");
     assert!(!body.contains("Garmin auto-upload: on"), "{body}");
 }
+
+// ---------- upload on save, Send to Garmin ----------
+
+use archery_journal::garmin::UploadOutcome;
+use archery_journal::model::{GarminStatus, Id, NotSentReason, id_hex, parse_id};
+
+const BOW: &str = "name=Hoyt&bow_type=compound&peak_lb=60&holding_lb=12&rig_weight=4&rig_unit=kg";
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn session_form(bow: Id, unlock: &str, prf: &str) -> String {
+    format!(
+        "bow_id={}&start=2026-12-14T10:30&utc_offset_min=120&end_size=6&shots=120&unlock={}&prf={}",
+        id_hex(bow),
+        enc(unlock),
+        enc(prf)
+    )
+}
+
+struct Connected {
+    t: TestApp,
+    fake: Arc<FakeGarmin>,
+    a: Account,
+    phone: SoftPasskey,
+    bow: Id,
+}
+
+/// A signed-up user with Garmin connected (by `phone`) and one bow; the
+/// upload worker retries with zero backoff.
+async fn connected() -> Connected {
+    let (t, fake) = test_app_fake_fast();
+    fake.push_sign_in(Ok(FakeSignIn::Done(FakeGarmin::tokens("tok"))));
+    let mut phone = SoftPasskey::new(true);
+    let a = sign_up(&t, &mut phone).await;
+    let (st, _, body) = connect(&t, &a, &mut phone, &a.cred.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, _, body) = send(&t.app, post_form("/bows", Some(&a.login), BOW)).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    let bow = t.store.bows(a.user).unwrap()[0].id;
+    Connected {
+        t,
+        fake,
+        a,
+        phone,
+        bow,
+    }
+}
+
+impl Connected {
+    /// A `use` unlock by the connecting passkey: (cookies, assertion).
+    async fn unlock(&mut self) -> (String, String) {
+        let cred = self.a.cred.clone();
+        unlocked_for(&self.t, &self.a, &mut self.phone, &cred, "use").await
+    }
+
+    async fn save(
+        &self,
+        cookies: &str,
+        unlock: &str,
+        prf: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Id) {
+        let (st, h, body) = send(
+            &self.t.app,
+            post_form(
+                "/sessions",
+                Some(cookies),
+                &session_form(self.bow, unlock, prf),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+        let id = location(&h)
+            .strip_prefix("/sessions/")
+            .and_then(parse_id)
+            .unwrap_or_else(|| panic!("redirect to a session: {:?}", location(&h)));
+        assert!(self.t.store.session(self.a.user, id).unwrap().is_some());
+        (st, h, id)
+    }
+
+    fn status(&self, id: Id) -> Option<GarminStatus> {
+        self.t
+            .store
+            .session(self.a.user, id)
+            .unwrap()
+            .unwrap()
+            .garmin
+    }
+
+    /// Waits for the background worker to finish with session `id`.
+    async fn settled(&self, id: Id) -> Option<GarminStatus> {
+        for _ in 0..300 {
+            let st = self.status(id);
+            if !matches!(st, Some(GarminStatus::Sending { .. })) {
+                return st;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("upload never finished");
+    }
+}
+
+fn uploaded() -> Result<UploadOutcome, GarminError> {
+    Ok(UploadOutcome::Uploaded {
+        activity_id: Some("42".into()),
+    })
+}
+
+fn not_sent(reason: NotSentReason) -> Option<GarminStatus> {
+    Some(GarminStatus::NotSent { reason })
+}
+
+#[tokio::test]
+async fn save_with_unlock_sends() {
+    let mut c = connected().await;
+    c.fake.push_upload(uploaded());
+    let (cookies, assertion) = c.unlock().await;
+    let (_, h, id) = c.save(&cookies, &assertion, &b64(&FAKE_PRF)).await;
+    assert_eq!(location(&h), format!("/sessions/{}", id_hex(id)));
+    assert!(clears_cookie(&h, "aj_cer"), "ceremony cookie cleared");
+    assert!(
+        cookie_pair(&h, "aj_login").is_none(),
+        "login cookie untouched"
+    );
+    match c.settled(id).await {
+        Some(GarminStatus::Sent { activity_id, .. }) => {
+            assert_eq!(activity_id.as_deref(), Some("42"))
+        }
+        other => panic!("unexpected status {other:?}"),
+    }
+    let ups = c.fake.uploads();
+    assert_eq!(ups.len(), 1);
+    assert_eq!(ups[0].file_name, format!("archery-{}.fit", id_hex(id)));
+    let s = c.t.store.session(c.a.user, id).unwrap().unwrap();
+    assert!(
+        s.exported_unix.is_some(),
+        "a sent session counts as imported"
+    );
+}
+
+#[tokio::test]
+async fn save_without_unlock_marks_no_unlock() {
+    let c = connected().await;
+    let (_, h, id) = c.save(&c.a.login, "", "").await;
+    assert!(!clears_cookie(&h, "aj_cer"));
+    assert_eq!(c.status(id), not_sent(NotSentReason::NoUnlock));
+    assert!(c.fake.uploads().is_empty());
+}
+
+#[tokio::test]
+async fn save_not_connected_has_no_status() {
+    let (t, fake) = test_app_fake_fast();
+    let a = sign_up(&t, &mut SoftPasskey::new(true)).await;
+    let (st, _, body) = send(&t.app, post_form("/bows", Some(&a.login), BOW)).await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    let bow = t.store.bows(a.user).unwrap()[0].id;
+    let (st, _, body) = send(
+        &t.app,
+        post_form("/sessions", Some(&a.login), &session_form(bow, "", "")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    let s = &t.store.sessions(a.user).unwrap()[0];
+    assert_eq!(s.garmin, None);
+    assert!(fake.uploads().is_empty());
+    // The log form has no Garmin hooks.
+    let (_, _, body) = send(&t.app, get("/", Some(&a.login))).await;
+    assert!(!body.contains("data-garmin"), "{body}");
+    assert!(!body.contains("Saving also sends to Garmin"), "{body}");
+}
+
+#[tokio::test]
+async fn log_form_offers_garmin_when_connected() {
+    let c = connected().await;
+    let (_, _, body) = send(&c.t.app, get("/", Some(&c.a.login))).await;
+    assert!(body.contains("data-garmin"), "{body}");
+    assert!(body.contains(r#"name="unlock""#), "{body}");
+    assert!(body.contains(r#"name="prf""#), "{body}");
+    assert!(
+        body.contains("Saving also sends to Garmin (passkey tap)."),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn save_with_unlinked_passkey_or_bad_prf_saves_and_hints() {
+    let mut c = connected().await;
+    c.fake.push_upload(uploaded());
+    let (cookies, assertion) = c.unlock().await;
+    // The right passkey, but a PRF output that doesn't open its wrap.
+    let (_, h, id) = c.save(&cookies, &assertion, &b64(&[0xAB; 32])).await;
+    assert!(clears_cookie(&h, "aj_cer"));
+    assert_eq!(c.status(id), not_sent(NotSentReason::PasskeyNotLinked));
+    assert!(c.fake.uploads().is_empty());
+    let (st, _, body) = send(&c.t.app, get(location(&h), Some(&c.a.login))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.contains("Not sent"), "{body}");
+    assert!(
+        body.contains(
+            "This passkey isn't linked to Garmin. Reconnect Garmin from this device on the account page."
+        ),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn save_twice_with_same_unlock() {
+    let mut c = connected().await;
+    c.fake.push_upload(uploaded());
+    let (cookies, assertion) = c.unlock().await;
+    let prf = b64(&FAKE_PRF);
+    let (_, _, first) = c.save(&cookies, &assertion, &prf).await;
+    // A replay of the same (single-use) unlock still saves, without sending.
+    let (_, _, second) = c.save(&cookies, &assertion, &prf).await;
+    assert_ne!(first, second);
+    assert_eq!(c.t.store.sessions(c.a.user).unwrap().len(), 2);
+    assert_eq!(c.status(second), not_sent(NotSentReason::NoUnlock));
+    assert!(matches!(
+        c.settled(first).await,
+        Some(GarminStatus::Sent { .. })
+    ));
+    assert_eq!(c.fake.uploads().len(), 1);
+}
+
+#[tokio::test]
+async fn garmin_failure_never_fails_save() {
+    let mut c = connected().await;
+    c.fake.push_upload(Err(GarminError::Protocol));
+    let (cookies, assertion) = c.unlock().await;
+    let (_, _, id) = c.save(&cookies, &assertion, &b64(&FAKE_PRF)).await;
+    assert_eq!(c.settled(id).await, not_sent(NotSentReason::GaveUp));
+    assert_eq!(c.fake.uploads().len(), 1);
+    assert_eq!(c.t.store.sessions(c.a.user).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn save_when_signed_out_of_garmin_needs_reconnect() {
+    let mut c = connected().await;
+    c.t.store.set_garmin_needs_reconnect(c.a.user).unwrap();
+    let (cookies, assertion) = c.unlock().await;
+    let (_, h, id) = c.save(&cookies, &assertion, &b64(&FAKE_PRF)).await;
+    assert_eq!(c.status(id), not_sent(NotSentReason::NeedsReconnect));
+    assert!(c.fake.uploads().is_empty());
+    let (_, _, body) = send(&c.t.app, get(location(&h), Some(&c.a.login))).await;
+    assert!(
+        body.contains("Garmin signed you out — reconnect on the account page."),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn send_to_garmin_button_retries() {
+    let mut c = connected().await;
+    let (_, _, id) = c.save(&c.a.login, "", "").await;
+    assert_eq!(c.status(id), not_sent(NotSentReason::NoUnlock));
+    let page = format!("/sessions/{}", id_hex(id));
+    let (_, _, body) = send(&c.t.app, get(&page, Some(&c.a.login))).await;
+    assert!(body.contains("Send to Garmin"), "{body}");
+    assert!(
+        body.contains(&format!(r#"action="{page}/garmin""#)),
+        "{body}"
+    );
+
+    c.fake.push_upload(uploaded());
+    let (cookies, assertion) = c.unlock().await;
+    let form = format!("unlock={}&prf={}", enc(&assertion), enc(&b64(&FAKE_PRF)));
+    let (st, h, body) = send(
+        &c.t.app,
+        post_form(&format!("{page}/garmin"), Some(&cookies), &form),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    assert_eq!(location(&h), page);
+    assert!(clears_cookie(&h, "aj_cer"));
+    assert!(matches!(
+        c.settled(id).await,
+        Some(GarminStatus::Sent { .. })
+    ));
+    assert_eq!(c.fake.uploads().len(), 1);
+    let (_, _, body) = send(&c.t.app, get(&page, Some(&c.a.login))).await;
+    assert!(body.contains("Sent to Garmin"), "{body}");
+    assert!(!body.contains(">Send to Garmin<"), "{body}");
+}
+
+#[tokio::test]
+async fn send_to_garmin_is_owner_only() {
+    let c = connected().await;
+    let (_, _, id) = c.save(&c.a.login, "", "").await;
+    let other = sign_up(&c.t, &mut SoftPasskey::new(true)).await;
+    let (st, _, _) = send(
+        &c.t.app,
+        post_form(
+            &format!("/sessions/{}/garmin", id_hex(id)),
+            Some(&other.login),
+            "unlock=&prf=",
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(c.status(id), not_sent(NotSentReason::NoUnlock));
+}
+
+#[tokio::test]
+async fn disconnect_interrupts_sending_sessions() {
+    let c = connected().await;
+    let (_, _, id) = c.save(&c.a.login, "", "").await;
+    c.t.store
+        .set_session_garmin(c.a.user, id, &GarminStatus::Sending { since_unix: 1 })
+        .unwrap();
+    let (st, _, _) = send(
+        &c.t.app,
+        post_form("/garmin/disconnect", Some(&c.a.login), ""),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    assert_eq!(c.status(id), not_sent(NotSentReason::Interrupted));
+}

@@ -59,6 +59,8 @@ button.danger { color: var(--danger); border-color: var(--danger); }
           color: inherit; text-decoration: none; }
 .list .meta { color: var(--muted); font-size: .9rem; white-space: nowrap; }
 .badge { font-size: .8rem; padding: .1rem .5rem; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.badge.sent { color: var(--accent); border-color: var(--accent); }
+.badge.warn { color: var(--danger); border-color: var(--danger); }
 [role=alert]:not(:empty) { color: var(--danger); margin: .75rem 0; }
 [hidden] { display: none !important; }
 form.inline { display: inline; }

@@ -20,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use super::auth::{self, ApiError, ceremony_clear_cookie, verify_unlock};
 use super::{AppError, AppState, CurrentUser, cookie, now_unix, set_cookie};
 use crate::garmin::{GarminError, GarminTokens, MfaPending, SignIn};
-use crate::model::{Id, id_hex, new_id, parse_id};
+use crate::model::{GarminStatus, Id, NotSentReason, id_hex, new_id, parse_id};
 use crate::store::GarminRec;
 use crate::vault::{self, Prf};
 
@@ -245,12 +245,21 @@ pub async fn mfa(
 }
 
 /// `POST /garmin/disconnect` (form): forgets the tokens and every wrap.
+/// Uploads still in flight stop, so their sessions become "Not sent".
 pub async fn disconnect(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<Redirect, AppError> {
     state.store.delete_garmin(user)?;
     mfa_map(&state).retain(|_, p| p.user != user);
+    let interrupted = GarminStatus::NotSent {
+        reason: NotSentReason::Interrupted,
+    };
+    for s in state.store.sessions(user)? {
+        if matches!(s.garmin, Some(GarminStatus::Sending { .. })) {
+            state.store.set_session_garmin(user, s.id, &interrupted)?;
+        }
+    }
     Ok(Redirect::to("/account"))
 }
 
