@@ -41,6 +41,10 @@ struct ServeArgs {
 }
 
 fn serve(a: ServeArgs) -> Result<(), String> {
+    // Logging guard: deliberately no env-filter / debug level. At debug,
+    // reqwest and hyper log request URLs, and Garmin's sign-in redirects carry
+    // sign-in tickets in theirs. If a filter is ever added, pin
+    // `reqwest=warn,hyper=warn` in it.
     tracing_subscriber::fmt().with_target(false).init();
     let store = Store::open(&a.db).map_err(|e| e.to_string())?;
     let n = web::prepare_store(&store).map_err(|e| e.to_string())?;

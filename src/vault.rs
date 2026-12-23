@@ -131,6 +131,39 @@ mod tests {
         assert!(open_blob(&d, 7, &s).is_none());
     }
 
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Known answers pinning the on-disk format: AAD = label || user (u128
+    /// big-endian) || cred_id, and KEK = HKDF-SHA256(salt none, ikm PRF,
+    /// info "aj garmin kek v1"). Values computed independently (Python
+    /// hmac/hashlib), not from this code.
+    #[test]
+    fn known_answers() {
+        let mut blob = b"aj garmin blob v1".to_vec();
+        blob.extend_from_slice(&[0u8; 15]);
+        blob.push(1);
+        assert_eq!(aad(BLOB_AAD, 1, &[]), blob);
+        assert_eq!(
+            hex(&aad(BLOB_AAD, 1, &[])),
+            "616a206761726d696e20626c6f6220763100000000000000000000000000000001"
+        );
+        let mut wrap = b"aj garmin wrap v1".to_vec();
+        wrap.extend_from_slice(&[0u8; 15]);
+        wrap.push(1);
+        wrap.push(b'c');
+        assert_eq!(aad(WRAP_AAD, 1, b"c"), wrap);
+        assert_eq!(
+            hex(&aad(WRAP_AAD, 1, b"c")),
+            "616a206761726d696e20777261702076310000000000000000000000000000000163"
+        );
+        assert_eq!(
+            hex(&*kek(&[0x11; 32])),
+            "f409731042b5227cbd58cfca87c75304f923ebc147ec4414ee858f93b92189bc"
+        );
+    }
+
     #[test]
     fn nonces_differ() {
         let d = new_dek();

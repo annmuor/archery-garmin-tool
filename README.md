@@ -10,8 +10,9 @@ of what the watch already counted. The activity shows as "Archery".
 - Sign-in with passkeys only. Sign-up needs an invite code.
 - No personal data: no email, name, body weight or Garmin password. If you turn
   on auto-upload, the Garmin sign-in token is stored encrypted with your passkey
-  and is readable only while you save. The server stores a random user id,
-  passkey public keys, bows and sessions.
+  and is readable only while you save, during the background retry window after
+  a save (up to about 45 minutes) and during a pending 2FA step (5 minutes).
+  The server stores a random user id, passkey public keys, bows and sessions.
 
 Design: `docs/superpowers/specs/2026-12-14-archery-journal-design.md`.
 
