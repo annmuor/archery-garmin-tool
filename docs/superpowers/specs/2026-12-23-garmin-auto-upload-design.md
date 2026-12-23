@@ -220,7 +220,9 @@ format was:
    credentials, prints nothing secret) proves sign-in, refresh and upload of
    `gate-archery.fit` against the real account.
 
-**Gate result: pending.** If Garmin's sign-in proves impossible to automate
+**Gate result (2026-12-23): passed.** The mobile-app flow (`--path auto`, first attempt `mobile: ok`) signed in, refreshed the OAuth2 token from the OAuth1 token, and uploaded a fresh FIT (activity created). No 2FA on the owner's account, so the 2FA path is only covered by the fake. Duplicate handling is taken from the HAR (409, code 202).
+
+Before the gate ran: If Garmin's sign-in proves impossible to automate
 reliably (captcha, bot checks), stop and come back to the owner before
 building the rest.
 
