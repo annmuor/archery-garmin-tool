@@ -55,6 +55,34 @@ pub struct Session {
     pub result: SessionResult,
     pub created_unix: i64,
     pub exported_unix: Option<i64>,
+    #[serde(default)]
+    pub garmin: Option<GarminStatus>,
+}
+
+/// Outcome of the Garmin auto-upload for one session.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum GarminStatus {
+    Sending {
+        since_unix: i64,
+    },
+    Sent {
+        at_unix: i64,
+        activity_id: Option<String>,
+    },
+    NotSent {
+        reason: NotSentReason,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotSentReason {
+    NoUnlock,
+    PasskeyNotLinked,
+    GaveUp,
+    NeedsReconnect,
+    Interrupted,
 }
 
 #[cfg(test)]

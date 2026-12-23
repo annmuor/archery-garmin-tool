@@ -238,6 +238,7 @@ pub async fn create(
         result: compute(&p.bow.params, p.shots),
         created_unix: now,
         exported_unix: None,
+        garmin: None,
     };
     state.store.add_session(user, &session, p.end_size)?;
     Ok(Redirect::to(&format!("/sessions/{}", id_hex(session.id))).into_response())

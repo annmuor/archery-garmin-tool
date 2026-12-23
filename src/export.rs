@@ -100,6 +100,7 @@ mod tests {
             shots: 60,
             created_unix: 1_797_240_000,
             exported_unix: None,
+            garmin: None,
         }
     }
 

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::model::{Bow, Id, Session, new_id};
+use crate::model::{Bow, GarminStatus, Id, NotSentReason, Session, new_id};
+use crate::vault::Sealed;
 
 const USERS: TableDefinition<u128, &[u8]> = TableDefinition::new("users_v1");
 const CREDENTIALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("credentials_v1");
@@ -16,6 +17,8 @@ const USER_CREDENTIALS: TableDefinition<(u128, &[u8]), ()> =
 const BOWS: TableDefinition<(u128, u128), &[u8]> = TableDefinition::new("bows_v1");
 const SESSIONS: TableDefinition<(u128, u128), &[u8]> = TableDefinition::new("sessions_v1");
 const LOGINS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("logins_v1");
+const GARMIN: TableDefinition<u128, &[u8]> = TableDefinition::new("garmin_v1");
+const GARMIN_WRAPS: TableDefinition<(u128, &[u8]), &[u8]> = TableDefinition::new("garmin_wraps_v1");
 const CEREMONIES: TableDefinition<u128, &[u8]> = TableDefinition::new("ceremonies_v1");
 
 #[derive(Debug)]
@@ -113,6 +116,14 @@ fn user_range(user: Id) -> std::ops::RangeInclusive<(u128, u128)> {
     (user, 0)..=(user, u128::MAX)
 }
 
+/// A user's encrypted Garmin connection.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct GarminRec {
+    pub blob: Sealed,
+    pub needs_reconnect: bool,
+    pub connected_unix: i64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
@@ -129,6 +140,8 @@ impl Store {
         tx.open_table(SESSIONS)?;
         tx.open_table(LOGINS)?;
         tx.open_table(CEREMONIES)?;
+        tx.open_table(GARMIN)?;
+        tx.open_table(GARMIN_WRAPS)?;
         tx.commit()?;
         Ok(Store { db: Arc::new(db) })
     }
@@ -184,6 +197,7 @@ impl Store {
                     .map(|l| l.user != user)
                     .unwrap_or(false)
             })?;
+            Self::remove_garmin(&tx, user)?;
         }
         tx.commit()?;
         Ok(())
@@ -465,6 +479,153 @@ impl Store {
         Ok(n)
     }
 
+    // ---- garmin ----
+
+    /// Replaces the user's Garmin record and all its key wraps atomically.
+    pub fn put_garmin(&self, user: Id, rec: &GarminRec, wraps: &[(Vec<u8>, Sealed)]) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        Self::remove_garmin(&tx, user)?;
+        tx.open_table(GARMIN)?
+            .insert(user, to_json(rec)?.as_slice())?;
+        let mut t = tx.open_table(GARMIN_WRAPS)?;
+        for (cred, w) in wraps {
+            t.insert((user, cred.as_slice()), to_json(w)?.as_slice())?;
+        }
+        drop(t);
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn garmin(&self, user: Id) -> Result<Option<GarminRec>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(GARMIN)?;
+        match t.get(user)? {
+            Some(v) => Ok(Some(from_json(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn garmin_wrap(&self, user: Id, cred_id: &[u8]) -> Result<Option<Sealed>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(GARMIN_WRAPS)?;
+        match t.get((user, cred_id))? {
+            Some(v) => Ok(Some(from_json(v.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn garmin_wrapped_credentials(&self, user: Id) -> Result<Vec<Vec<u8>>> {
+        let tx = self.db.begin_read()?;
+        let t = tx.open_table(GARMIN_WRAPS)?;
+        let mut out = Vec::new();
+        for r in t.range((user, &[][..])..)? {
+            let (k, _) = r?;
+            let (u, c) = k.value();
+            if u != user {
+                break;
+            }
+            out.push(c.to_vec());
+        }
+        Ok(out)
+    }
+
+    /// Replaces the sealed credentials; false if the user has no record.
+    pub fn update_garmin_blob(&self, user: Id, blob: &Sealed) -> Result<bool> {
+        self.modify_garmin(user, |r| r.blob = blob.clone())
+    }
+
+    /// Flags the connection as needing a re-login; false if no record.
+    pub fn set_garmin_needs_reconnect(&self, user: Id) -> Result<bool> {
+        self.modify_garmin(user, |r| r.needs_reconnect = true)
+    }
+
+    pub fn delete_garmin(&self, user: Id) -> Result<()> {
+        let tx = self.db.begin_write()?;
+        Self::remove_garmin(&tx, user)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn modify_garmin(&self, user: Id, f: impl FnOnce(&mut GarminRec)) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let found = {
+            let mut t = tx.open_table(GARMIN)?;
+            let rec = t.get(user)?.map(|v| from_json::<GarminRec>(v.value()));
+            match rec {
+                Some(r) => {
+                    let mut r = r?;
+                    f(&mut r);
+                    t.insert(user, to_json(&r)?.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        tx.commit()?;
+        Ok(found)
+    }
+
+    fn remove_garmin(tx: &redb::WriteTransaction, user: Id) -> Result<()> {
+        tx.open_table(GARMIN)?.remove(user)?;
+        tx.open_table(GARMIN_WRAPS)?
+            .extract_if(.., |(u, _), _| u == user)?
+            .for_each(drop);
+        Ok(())
+    }
+
+    /// Sets a session's Garmin status; false if the session is gone. A first
+    /// `Sent` also marks the session as exported.
+    pub fn set_session_garmin(&self, user: Id, session: Id, st: &GarminStatus) -> Result<bool> {
+        let tx = self.db.begin_write()?;
+        let found = {
+            let mut t = tx.open_table(SESSIONS)?;
+            let cur = t
+                .get((user, session))?
+                .map(|v| from_json::<Session>(v.value()));
+            match cur {
+                Some(s) => {
+                    let mut s = s?;
+                    if let GarminStatus::Sent { at_unix, .. } = st
+                        && s.exported_unix.is_none()
+                    {
+                        s.exported_unix = Some(*at_unix);
+                    }
+                    s.garmin = Some(st.clone());
+                    t.insert((user, session), to_json(&s)?.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        tx.commit()?;
+        Ok(found)
+    }
+
+    /// Startup sweep: uploads that were in flight when the process died.
+    pub fn mark_interrupted_uploads(&self) -> Result<usize> {
+        let tx = self.db.begin_write()?;
+        let n = {
+            let mut t = tx.open_table(SESSIONS)?;
+            let mut stuck = Vec::new();
+            for r in t.iter()? {
+                let (k, v) = r?;
+                let s: Session = from_json(v.value())?;
+                if matches!(s.garmin, Some(GarminStatus::Sending { .. })) {
+                    stuck.push((k.value(), s));
+                }
+            }
+            for (k, mut s) in stuck.iter().cloned() {
+                s.garmin = Some(GarminStatus::NotSent {
+                    reason: NotSentReason::Interrupted,
+                });
+                t.insert(k, to_json(&s)?.as_slice())?;
+            }
+            stuck.len()
+        };
+        tx.commit()?;
+        Ok(n)
+    }
+
     // ---- helpers for (user, id) tables ----
 
     fn put<T: Serialize>(
@@ -522,7 +683,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::calc::{BowParams, BowType, compute};
-    use crate::model::{Bow, Session, new_id};
+    use crate::model::{Bow, GarminStatus, NotSentReason, Session, new_id};
 
     fn store() -> (Store, tempfile::NamedTempFile) {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -563,6 +724,7 @@ mod tests {
             result: compute(&bow.params, 60),
             created_unix: start,
             exported_unix: None,
+            garmin: None,
         }
     }
 
@@ -617,6 +779,8 @@ mod tests {
             s.put_session(u, &session(&bw, 1_700_000_000)).unwrap();
             s.add_credential(u, &u.to_le_bytes(), b"{}").unwrap();
             s.put_login([u as u8; 32], u, i64::MAX).unwrap();
+            s.put_garmin(u, &grec(1), &[(u.to_le_bytes().to_vec(), sealed(2))])
+                .unwrap();
         }
         s.delete_user(a).unwrap();
         assert!(!s.user_exists(a).unwrap());
@@ -625,12 +789,148 @@ mod tests {
         assert!(s.credential_ids(a).unwrap().is_empty());
         assert_eq!(s.credential(&a.to_le_bytes()).unwrap(), None);
         assert_eq!(s.login([a as u8; 32], 0).unwrap(), None);
+        assert_eq!(s.garmin(a).unwrap(), None);
+        assert_eq!(s.garmin_wrap(a, &a.to_le_bytes()).unwrap(), None);
         assert!(s.user_exists(b).unwrap());
         assert_eq!(s.bows(b).unwrap().len(), 1);
         assert_eq!(s.sessions(b).unwrap().len(), 1);
         assert_eq!(s.credential_ids(b).unwrap(), vec![b.to_le_bytes().to_vec()]);
         assert_eq!(s.login([b as u8; 32], 0).unwrap(), Some(b));
         assert_eq!(s.user_count().unwrap(), 1);
+    }
+
+    fn sealed(b: u8) -> crate::vault::Sealed {
+        crate::vault::Sealed {
+            nonce: [b; 12],
+            ct: vec![b; 4],
+        }
+    }
+
+    fn grec(b: u8) -> GarminRec {
+        GarminRec {
+            blob: sealed(b),
+            needs_reconnect: false,
+            connected_unix: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn garmin_put_get_replace() {
+        let (s, _f) = store();
+        let u = s.create_user(0).unwrap();
+        assert_eq!(s.garmin(u).unwrap(), None);
+        s.put_garmin(
+            u,
+            &grec(1),
+            &[(b"A".to_vec(), sealed(2)), (b"B".to_vec(), sealed(3))],
+        )
+        .unwrap();
+        assert_eq!(s.garmin(u).unwrap(), Some(grec(1)));
+        assert_eq!(s.garmin_wrap(u, b"A").unwrap(), Some(sealed(2)));
+        s.put_garmin(u, &grec(4), &[(b"C".to_vec(), sealed(5))])
+            .unwrap();
+        assert_eq!(s.garmin(u).unwrap(), Some(grec(4)));
+        assert_eq!(
+            s.garmin_wrapped_credentials(u).unwrap(),
+            vec![b"C".to_vec()]
+        );
+        assert_eq!(s.garmin_wrap(u, b"A").unwrap(), None);
+        assert_eq!(s.garmin_wrap(u, b"C").unwrap(), Some(sealed(5)));
+    }
+
+    #[test]
+    fn garmin_update_after_delete_is_noop() {
+        let (s, _f) = store();
+        let u = s.create_user(0).unwrap();
+        s.put_garmin(u, &grec(1), &[(b"A".to_vec(), sealed(2))])
+            .unwrap();
+        assert!(s.update_garmin_blob(u, &sealed(9)).unwrap());
+        assert_eq!(s.garmin(u).unwrap().unwrap().blob, sealed(9));
+        assert!(s.set_garmin_needs_reconnect(u).unwrap());
+        assert!(s.garmin(u).unwrap().unwrap().needs_reconnect);
+        s.delete_garmin(u).unwrap();
+        assert!(!s.update_garmin_blob(u, &sealed(7)).unwrap());
+        assert!(!s.set_garmin_needs_reconnect(u).unwrap());
+        assert_eq!(s.garmin(u).unwrap(), None);
+        assert!(s.garmin_wrapped_credentials(u).unwrap().is_empty());
+    }
+
+    #[test]
+    fn garmin_deleted_with_user() {
+        let (s, _f) = store();
+        let (a, b) = (s.create_user(0).unwrap(), s.create_user(0).unwrap());
+        for u in [a, b] {
+            s.put_garmin(u, &grec(1), &[(b"A".to_vec(), sealed(2))])
+                .unwrap();
+        }
+        s.delete_user(a).unwrap();
+        assert_eq!(s.garmin(a).unwrap(), None);
+        assert_eq!(s.garmin_wrap(a, b"A").unwrap(), None);
+        assert_eq!(s.garmin(b).unwrap(), Some(grec(1)));
+        assert_eq!(s.garmin_wrap(b, b"A").unwrap(), Some(sealed(2)));
+    }
+
+    #[test]
+    fn set_session_garmin_sent_sets_exported_once() {
+        let (s, _f) = store();
+        let u = s.create_user(0).unwrap();
+        let b = bow("x");
+        let ss = session(&b, 1_700_000_000);
+        s.put_session(u, &ss).unwrap();
+        let sent = |at| GarminStatus::Sent {
+            at_unix: at,
+            activity_id: Some("42".into()),
+        };
+        assert!(s.set_session_garmin(u, ss.id, &sent(100)).unwrap());
+        let got = s.session(u, ss.id).unwrap().unwrap();
+        assert_eq!(got.exported_unix, Some(100));
+        assert_eq!(got.garmin, Some(sent(100)));
+        assert!(s.set_session_garmin(u, ss.id, &sent(200)).unwrap());
+        let got = s.session(u, ss.id).unwrap().unwrap();
+        assert_eq!(got.exported_unix, Some(100));
+        assert_eq!(got.garmin, Some(sent(200)));
+        assert!(!s.set_session_garmin(u, new_id(), &sent(1)).unwrap());
+    }
+
+    #[test]
+    fn mark_interrupted_uploads() {
+        let (s, _f) = store();
+        let u = s.create_user(0).unwrap();
+        let b = bow("x");
+        let ids: Vec<_> = (0..3)
+            .map(|i| {
+                let ss = session(&b, 1_700_000_000 + i);
+                s.put_session(u, &ss).unwrap();
+                ss.id
+            })
+            .collect();
+        let sending = GarminStatus::Sending { since_unix: 5 };
+        s.set_session_garmin(u, ids[0], &sending).unwrap();
+        s.set_session_garmin(u, ids[1], &sending).unwrap();
+        let sent = GarminStatus::Sent {
+            at_unix: 6,
+            activity_id: None,
+        };
+        s.set_session_garmin(u, ids[2], &sent).unwrap();
+        assert_eq!(s.mark_interrupted_uploads().unwrap(), 2);
+        let interrupted = Some(GarminStatus::NotSent {
+            reason: NotSentReason::Interrupted,
+        });
+        for id in &ids[..2] {
+            assert_eq!(s.session(u, *id).unwrap().unwrap().garmin, interrupted);
+        }
+        assert_eq!(s.session(u, ids[2]).unwrap().unwrap().garmin, Some(sent));
+        assert_eq!(s.mark_interrupted_uploads().unwrap(), 0);
+    }
+
+    #[test]
+    fn old_session_json_decodes() {
+        let b = bow("x");
+        let json = serde_json::to_string(&session(&b, 1_700_000_000)).unwrap();
+        let old = json.replace(",\"garmin\":null", "");
+        assert!(!old.contains("garmin"));
+        let got: Session = serde_json::from_str(&old).unwrap();
+        assert_eq!(got.garmin, None);
     }
 
     #[test]
