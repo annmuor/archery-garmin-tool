@@ -1,19 +1,20 @@
-//! Background Garmin upload worker: one job at a time, retried with backoff.
+//! Background Garmin uploads, retried with backoff. Each job runs as its own
+//! tokio task, so one job's backoff never holds up another.
 //!
 //! The caller sets the session to `Sending` and hands over the unlocked DEK;
-//! the worker owns it for the life of the job and drops it when the job ends.
-//! The retry queue is in memory only and never shown to the user.
+//! the job's task owns it for the life of the job (at most the retry window,
+//! [`SENDING_STALE_AFTER`]) and drops it when the job ends. Retries live in
+//! memory only and are never shown to the user.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::garmin::{GarminApi, GarminError, GarminTokens, UploadOutcome};
 use crate::model::{GarminStatus, Id, NotSentReason, id_hex};
 use crate::store::{Store, StoreError};
-use crate::vault::{self, Dek};
+use crate::vault::{self, Dek, Sealed};
 
 use super::now_unix;
 
@@ -25,84 +26,79 @@ pub const BACKOFF: [Duration; 4] = [
     Duration::from_secs(30 * 60),
 ];
 
+/// Slack on top of the backoff for the Garmin requests themselves.
+const STALE_MARGIN: Duration = Duration::from_secs(10 * 60);
+
+/// A session still `Sending` this long after it started can no longer be
+/// in flight (the whole retry window plus a margin): it is shown as not sent
+/// and may be sent again.
+pub const SENDING_STALE_AFTER: Duration = {
+    let mut secs = STALE_MARGIN.as_secs();
+    let mut i = 0;
+    while i < BACKOFF.len() {
+        secs += BACKOFF[i].as_secs();
+        i += 1;
+    }
+    Duration::from_secs(secs)
+};
+
+/// True if a `Sending` status that started at `since_unix` is older than
+/// the retry window, i.e. the upload is certainly no longer running.
+pub fn sending_is_stale(since_unix: i64, now: i64) -> bool {
+    now.saturating_sub(since_unix) > SENDING_STALE_AFTER.as_secs() as i64
+}
+
 pub struct Job {
     pub user: Id,
     pub session: Id,
     pub dek: Dek,
 }
 
-struct Worker {
-    rx: mpsc::UnboundedReceiver<Job>,
-    store: Store,
-    garmin: Arc<dyn GarminApi>,
-    backoff: Vec<Duration>,
-}
-
 #[derive(Clone)]
 pub struct Uploader {
-    tx: mpsc::UnboundedSender<Job>,
-    /// The not-yet-started worker; taken and spawned on the first enqueue
-    /// (so building the state needs no tokio runtime).
-    idle: Arc<Mutex<Option<Worker>>>,
+    store: Store,
+    garmin: Arc<dyn GarminApi>,
+    backoff: Arc<[Duration]>,
 }
 
 impl Uploader {
-    /// An uploader whose worker task starts on the first [`enqueue`](Self::enqueue).
+    /// An uploader; building it needs no tokio runtime.
     pub fn new(store: Store, garmin: Arc<dyn GarminApi>, backoff: Vec<Duration>) -> Uploader {
-        let (tx, rx) = mpsc::unbounded_channel();
         Uploader {
-            tx,
-            idle: Arc::new(Mutex::new(Some(Worker {
-                rx,
-                store,
-                garmin,
-                backoff,
-            }))),
+            store,
+            garmin,
+            backoff: backoff.into(),
         }
     }
 
-    /// Like [`new`](Self::new) but starts the worker now. Must be called
-    /// inside a tokio runtime.
+    /// Same as [`new`](Self::new); kept for callers that start it in a runtime.
     pub fn spawn(store: Store, garmin: Arc<dyn GarminApi>, backoff: Vec<Duration>) -> Uploader {
-        let u = Self::new(store, garmin, backoff);
-        u.start();
-        u
+        Self::new(store, garmin, backoff)
     }
 
-    /// Queues an upload. The caller has already set the session to `Sending`.
-    /// Must be called inside a tokio runtime (any request handler is).
+    /// Starts an upload as its own task. The caller has already set the
+    /// session to `Sending`. Must be called inside a tokio runtime (any
+    /// request handler is); otherwise the job (and its DEK) is dropped.
     pub fn enqueue(&self, job: Job) {
-        if self.tx.send(job).is_err() {
-            // Only if the worker task is gone; the DEK was dropped with the job.
-            tracing::error!("garmin upload: worker not running, job dropped");
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("garmin upload: no tokio runtime, job dropped");
             return;
-        }
-        self.start();
-    }
-
-    fn start(&self) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.is_none() {
-            return;
-        }
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                let w = idle.take().expect("checked above");
-                h.spawn(worker(w));
+        };
+        let (store, garmin, backoff) = (
+            self.store.clone(),
+            self.garmin.clone(),
+            self.backoff.clone(),
+        );
+        let enqueued_unix = now_unix();
+        let inner = h.spawn(async move {
+            run_job(&store, &*garmin, &backoff, job, enqueued_unix).await;
+        });
+        // Watched by a second task only to log a panic.
+        h.spawn(async move {
+            if inner.await.is_err() {
+                tracing::error!("garmin upload: job panicked");
             }
-            Err(_) => tracing::error!("garmin upload: no tokio runtime, worker not started"),
-        }
-    }
-}
-
-async fn worker(mut w: Worker) {
-    while let Some(job) = w.rx.recv().await {
-        let (store, garmin, backoff) = (w.store.clone(), w.garmin.clone(), w.backoff.clone());
-        // A separate task, so a panic in one job does not stop the queue.
-        let r = tokio::spawn(async move { run_job(&store, &*garmin, &backoff, job).await }).await;
-        if r.is_err() {
-            tracing::error!("garmin upload: job panicked");
-        }
+        });
     }
 }
 
@@ -124,17 +120,26 @@ fn not_sent(reason: NotSentReason) -> End {
     End::Status(GarminStatus::NotSent { reason })
 }
 
-/// The Garmin record is gone (disconnected, or the user was deleted). The
-/// session, if it still exists, must not stay "Sending"; writing the status
-/// never recreates a deleted session.
+/// The Garmin record this job started with is gone (disconnected,
+/// reconnected, or the user was deleted). The session, if it still exists,
+/// must not stay "Sending"; writing the status never recreates a deleted
+/// session.
 fn disconnected() -> End {
     not_sent(NotSentReason::Interrupted)
 }
 
 /// Runs one job to completion (all attempts). The DEK is dropped on return.
-pub(crate) async fn run_job(store: &Store, garmin: &dyn GarminApi, backoff: &[Duration], job: Job) {
+/// `enqueued_unix` is when the job was queued: a record connected at or
+/// after it is a reconnect, not a key mismatch.
+pub(crate) async fn run_job(
+    store: &Store,
+    garmin: &dyn GarminApi,
+    backoff: &[Duration],
+    job: Job,
+    enqueued_unix: i64,
+) {
     let Job { user, session, dek } = job;
-    let end = match attempts(store, garmin, backoff, user, session, &dek).await {
+    let end = match attempts(store, garmin, backoff, user, session, &dek, enqueued_unix).await {
         Ok(end) => end,
         Err(_) => {
             tracing::error!("garmin upload: store error");
@@ -156,7 +161,9 @@ pub(crate) async fn run_job(store: &Store, garmin: &dyn GarminApi, backoff: &[Du
                         tracing::warn!("garmin upload: key does not open the stored sign-in")
                     }
                     NotSentReason::Interrupted => {
-                        tracing::info!("garmin upload: stopped (disconnected or deleted)")
+                        tracing::info!(
+                            "garmin upload: stopped (disconnected, reconnected or deleted)"
+                        )
                     }
                     NotSentReason::NoUnlock => {}
                 },
@@ -176,6 +183,7 @@ async fn attempts(
     user: Id,
     session: Id,
     dek: &Dek,
+    enqueued_unix: i64,
 ) -> Result<End, StoreError> {
     let mut waits = backoff.iter();
     let mut force_refresh = false;
@@ -194,7 +202,8 @@ async fn attempts(
         };
     }
     loop {
-        // Reloaded every attempt: the user may disconnect during a backoff.
+        // Reloaded every attempt: the user may disconnect or reconnect
+        // during a backoff.
         let Some(rec) = store.garmin(user)? else {
             return Ok(disconnected());
         };
@@ -202,12 +211,19 @@ async fn attempts(
             return Ok(not_sent(NotSentReason::NeedsReconnect));
         }
         let Some(plain) = vault::open_blob(dek, user, &rec.blob) else {
+            // A newer connection has its own key; this job's is just stale.
+            if rec.connected_unix >= enqueued_unix {
+                return Ok(disconnected());
+            }
             return Ok(not_sent(NotSentReason::PasskeyNotLinked));
         };
         let Ok(mut tokens) = serde_json::from_slice::<GarminTokens>(&plain) else {
             return Ok(not_sent(NotSentReason::GaveUp));
         };
         drop(plain);
+        // The blob this job last saw: every write to the record is a
+        // compare-and-set against it, so a reconnect is never overwritten.
+        let mut current: Sealed = rec.blob;
 
         if force_refresh || tokens.needs_refresh(now_unix()) {
             match garmin.refresh(&tokens).await {
@@ -215,14 +231,16 @@ async fn attempts(
                     let plain = Zeroizing::new(
                         serde_json::to_vec(&fresh).expect("tokens serialise to JSON"),
                     );
-                    if !store.update_garmin_blob(user, &vault::seal_blob(dek, user, &plain))? {
+                    let sealed = vault::seal_blob(dek, user, &plain);
+                    if !store.update_garmin_blob(user, &current, &sealed)? {
                         return Ok(disconnected());
                     }
+                    current = sealed;
                     tokens = fresh;
                     force_refresh = false;
                 }
                 Err(GarminError::Transient) => retry_or_give_up!(),
-                Err(GarminError::AuthRejected) => return reconnect(store, user),
+                Err(GarminError::AuthRejected) => return reconnect(store, user, &current),
                 Err(_) => return Ok(not_sent(NotSentReason::GaveUp)),
             }
         }
@@ -246,14 +264,16 @@ async fn attempts(
                 auth_retried = true;
                 force_refresh = true;
             }
-            Err(GarminError::AuthRejected) => return reconnect(store, user),
+            Err(GarminError::AuthRejected) => return reconnect(store, user, &current),
             Err(_) => return Ok(not_sent(NotSentReason::GaveUp)),
         }
     }
 }
 
-fn reconnect(store: &Store, user: Id) -> Result<End, StoreError> {
-    if store.set_garmin_needs_reconnect(user)? {
+/// Flags the connection this job used as signed out — unless it has been
+/// replaced or removed meanwhile, in which case the job just stops.
+fn reconnect(store: &Store, user: Id, expected: &Sealed) -> Result<End, StoreError> {
+    if store.set_garmin_needs_reconnect(user, expected)? {
         Ok(not_sent(NotSentReason::NeedsReconnect))
     } else {
         Ok(disconnected())
@@ -267,6 +287,7 @@ mod tests {
     use crate::garmin::fake::FakeGarmin;
     use crate::model::{Session, new_id};
     use crate::store::GarminRec;
+    use std::sync::Mutex;
 
     const PRF: [u8; 32] = [9u8; 32];
     const CRED: &[u8] = b"cred";
@@ -345,7 +366,7 @@ mod tests {
 
         async fn run(&self) {
             let backoff = [Duration::ZERO, Duration::ZERO];
-            run_job(&self.store, &*self.fake, &backoff, self.job()).await;
+            run_job(&self.store, &*self.fake, &backoff, self.job(), now_unix()).await;
         }
 
         fn stored(&self) -> Option<Session> {
@@ -535,7 +556,8 @@ mod tests {
     #[tokio::test]
     async fn flagged_record_skips_garmin() {
         let e = Env::new(&FakeGarmin::tokens("old"));
-        e.store.set_garmin_needs_reconnect(e.user).unwrap();
+        let blob = e.store.garmin(e.user).unwrap().unwrap().blob;
+        e.store.set_garmin_needs_reconnect(e.user, &blob).unwrap();
         e.run().await;
         assert_eq!(e.status(), not_sent(NotSentReason::NeedsReconnect));
         assert!(e.fake.uploads().is_empty());
@@ -550,7 +572,7 @@ mod tests {
             session: e.session.id,
             dek: vault::new_dek(),
         };
-        run_job(&e.store, &*e.fake, &[], job).await;
+        run_job(&e.store, &*e.fake, &[], job, now_unix()).await;
         assert_eq!(e.status(), not_sent(NotSentReason::PasskeyNotLinked));
         assert!(e.fake.uploads().is_empty());
     }
@@ -616,11 +638,218 @@ mod tests {
             user: e.user,
             inner: e.fake.clone(),
         };
-        run_job(&e.store, &api, &[], e.job()).await;
+        run_job(&e.store, &api, &[], e.job(), now_unix()).await;
         assert_eq!(e.fake.refreshes().len(), 1);
         assert!(e.fake.uploads().is_empty());
         assert!(e.store.garmin(e.user).unwrap().is_none());
         assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
+    }
+
+    /// Replaces the user's connection as the connect handler does: a new
+    /// DEK, a new blob, connected now.
+    fn reconnect_now(store: &Store, user: Id) -> GarminRec {
+        let dek = vault::new_dek();
+        let plain = serde_json::to_vec(&FakeGarmin::tokens("fresh")).unwrap();
+        let rec = GarminRec {
+            blob: vault::seal_blob(&dek, user, &plain),
+            needs_reconnect: false,
+            connected_unix: now_unix(),
+        };
+        let wrap = vault::wrap_dek(&PRF, user, CRED, &dek);
+        store
+            .put_garmin(user, &rec, &[(CRED.to_vec(), wrap)])
+            .unwrap();
+        rec
+    }
+
+    /// The fake, with a hook run before each refresh and each upload (given
+    /// the 0-based call number), e.g. to reconnect while a call is in flight.
+    struct Hooked {
+        inner: Arc<FakeGarmin>,
+        on_refresh: Box<dyn Fn(usize) + Send + Sync>,
+        on_upload: Box<dyn Fn(usize) + Send + Sync>,
+        refreshes: std::sync::atomic::AtomicUsize,
+        uploads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Hooked {
+        fn new(
+            inner: Arc<FakeGarmin>,
+            on_refresh: impl Fn(usize) + Send + Sync + 'static,
+            on_upload: impl Fn(usize) + Send + Sync + 'static,
+        ) -> Hooked {
+            Hooked {
+                inner,
+                on_refresh: Box::new(on_refresh),
+                on_upload: Box::new(on_upload),
+                refreshes: Default::default(),
+                uploads: Default::default(),
+            }
+        }
+    }
+
+    impl GarminApi for Hooked {
+        fn sign_in<'a>(
+            &'a self,
+            e: &'a str,
+            p: &'a str,
+        ) -> crate::garmin::BoxFuture<'a, Result<crate::garmin::SignIn, GarminError>> {
+            self.inner.sign_in(e, p)
+        }
+        fn submit_mfa<'a>(
+            &'a self,
+            m: crate::garmin::MfaPending,
+            c: &'a str,
+        ) -> crate::garmin::BoxFuture<'a, Result<GarminTokens, GarminError>> {
+            self.inner.submit_mfa(m, c)
+        }
+        fn refresh<'a>(
+            &'a self,
+            t: &'a GarminTokens,
+        ) -> crate::garmin::BoxFuture<'a, Result<GarminTokens, GarminError>> {
+            use std::sync::atomic::Ordering;
+            (self.on_refresh)(self.refreshes.fetch_add(1, Ordering::SeqCst));
+            self.inner.refresh(t)
+        }
+        fn upload<'a>(
+            &'a self,
+            t: &'a GarminTokens,
+            n: &'a str,
+            f: Vec<u8>,
+        ) -> crate::garmin::BoxFuture<'a, Result<UploadOutcome, GarminError>> {
+            use std::sync::atomic::Ordering;
+            (self.on_upload)(self.uploads.fetch_add(1, Ordering::SeqCst));
+            self.inner.upload(t, n, f)
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_refresh_keeps_new_connection() {
+        let e = Env::new(&expired("old"));
+        e.fake.push_refresh(Ok(FakeGarmin::tokens("new")));
+        e.fake.push_upload(uploaded("1"));
+        let fresh = Arc::new(Mutex::new(None));
+        let (store, user, slot) = (e.store.clone(), e.user, fresh.clone());
+        let api = Hooked::new(
+            e.fake.clone(),
+            move |_| *slot.lock().unwrap() = Some(reconnect_now(&store, user)),
+            |_| {},
+        );
+        run_job(&e.store, &api, &[], e.job(), now_unix()).await;
+        let fresh = fresh.lock().unwrap().clone().unwrap();
+        assert_eq!(e.store.garmin(e.user).unwrap(), Some(fresh));
+        assert!(e.fake.uploads().is_empty());
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_rejected_upload_does_not_flag_new_connection() {
+        // Upload rejected -> refresh -> upload rejected again, but the user
+        // reconnected while that second upload was in flight.
+        let e = Env::new(&FakeGarmin::tokens("old"));
+        e.fake.push_upload(Err(GarminError::AuthRejected));
+        e.fake.push_refresh(Ok(FakeGarmin::tokens("new")));
+        e.fake.push_upload(Err(GarminError::AuthRejected));
+        let fresh = Arc::new(Mutex::new(None));
+        let (store, user, slot) = (e.store.clone(), e.user, fresh.clone());
+        let api = Hooked::new(
+            e.fake.clone(),
+            |_| {},
+            move |n| {
+                if n == 1 {
+                    *slot.lock().unwrap() = Some(reconnect_now(&store, user));
+                }
+            },
+        );
+        run_job(&e.store, &api, &[], e.job(), now_unix()).await;
+        let fresh = fresh.lock().unwrap().clone().unwrap();
+        let rec = e.store.garmin(e.user).unwrap().unwrap();
+        assert!(!rec.needs_reconnect);
+        assert_eq!(rec, fresh);
+        assert_eq!(e.fake.uploads().len(), 2);
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_rejected_refresh_does_not_flag_new_connection() {
+        let e = Env::new(&expired("old"));
+        e.fake.push_refresh(Err(GarminError::AuthRejected));
+        let (store, user) = (e.store.clone(), e.user);
+        let api = Hooked::new(
+            e.fake.clone(),
+            move |_| {
+                reconnect_now(&store, user);
+            },
+            |_| {},
+        );
+        run_job(&e.store, &api, &[], e.job(), now_unix()).await;
+        assert!(!e.store.garmin(e.user).unwrap().unwrap().needs_reconnect);
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn reconnect_before_job_runs_is_interrupted_not_unlinked() {
+        let e = Env::new(&FakeGarmin::tokens("old"));
+        e.fake.push_upload(uploaded("1"));
+        let job = e.job();
+        let enqueued = now_unix();
+        let fresh = reconnect_now(&e.store, e.user);
+        run_job(&e.store, &*e.fake, &[], job, enqueued).await;
+        assert_eq!(e.status(), not_sent(NotSentReason::Interrupted));
+        assert_eq!(e.store.garmin(e.user).unwrap(), Some(fresh));
+        assert!(e.fake.uploads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_jobs_backoff_does_not_hold_up_another() {
+        let e = Env::new(&FakeGarmin::tokens("old"));
+        let mut second = e.session.clone();
+        second.id = crate::model::new_id();
+        e.store.put_session(e.user, &second).unwrap();
+        // Whichever job uploads first waits a long backoff; the other must
+        // still finish promptly.
+        e.fake.push_upload(Err(GarminError::Transient));
+        e.fake.push_upload(uploaded("2"));
+        let u = Uploader::new(
+            e.store.clone(),
+            e.fake.clone(),
+            vec![Duration::from_secs(3600)],
+        );
+        u.enqueue(e.job());
+        u.enqueue(Job {
+            user: e.user,
+            session: second.id,
+            dek: e.dek(),
+        });
+        let sent = || {
+            [e.session.id, second.id]
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        e.store.session(e.user, **id).unwrap().unwrap().garmin,
+                        Some(GarminStatus::Sent { .. })
+                    )
+                })
+                .count()
+        };
+        for _ in 0..200 {
+            if sent() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent(), 1);
+        assert_eq!(e.fake.uploads().len(), 2);
+    }
+
+    #[test]
+    fn sending_stale_threshold() {
+        // The whole retry window (42.5 min) plus a 10 minute margin.
+        assert_eq!(SENDING_STALE_AFTER, Duration::from_secs(3150));
+        let limit = SENDING_STALE_AFTER.as_secs() as i64;
+        assert!(!sending_is_stale(1_000, 1_000 + limit));
+        assert!(sending_is_stale(1_000, 1_000 + limit + 1));
+        assert!(!sending_is_stale(1_000, 900));
     }
 
     #[tokio::test]

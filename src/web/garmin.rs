@@ -20,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use super::auth::{self, ApiError, ceremony_clear_cookie, verify_unlock};
 use super::{AppError, AppState, CurrentUser, cookie, now_unix, set_cookie};
 use crate::garmin::{GarminError, GarminTokens, MfaPending, SignIn};
-use crate::model::{GarminStatus, Id, NotSentReason, id_hex, new_id, parse_id};
+use crate::model::{Id, id_hex, new_id, parse_id};
 use crate::store::GarminRec;
 use crate::vault::{self, Prf};
 
@@ -112,6 +112,11 @@ fn mfa_map(state: &AppState) -> MutexGuard<'_, std::collections::HashMap<Id, Pen
     state.mfa.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Drops every pending 2FA sign-in of `user` (disconnect, account deletion).
+pub fn drop_pending_mfa(state: &AppState, user: Id) {
+    mfa_map(state).retain(|_, p| p.user != user);
+}
+
 /// Drops expired pending 2FA sign-ins; returns how many.
 pub fn purge_mfa(state: &AppState, now: i64) -> usize {
     let mut map = mfa_map(state);
@@ -184,6 +189,15 @@ pub async fn connect(
                     },
                 );
             }
+            // The entry holds the PRF: drop it at its TTL even if nothing
+            // else touches the map.
+            let mfa = state.mfa.clone();
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(MFA_TTL_S as u64);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                mfa.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            });
             let mfa_cookie = set_cookie(
                 MFA_COOKIE,
                 &id_hex(id),
@@ -251,15 +265,10 @@ pub async fn disconnect(
     CurrentUser(user): CurrentUser,
 ) -> Result<Redirect, AppError> {
     state.store.delete_garmin(user)?;
-    mfa_map(&state).retain(|_, p| p.user != user);
-    let interrupted = GarminStatus::NotSent {
-        reason: NotSentReason::Interrupted,
-    };
-    for s in state.store.sessions(user)? {
-        if matches!(s.garmin, Some(GarminStatus::Sending { .. })) {
-            state.store.set_session_garmin(user, s.id, &interrupted)?;
-        }
-    }
+    drop_pending_mfa(&state, user);
+    // One transaction, only sessions still `Sending`: a `Sent` written by
+    // the worker meanwhile is kept.
+    state.store.interrupt_user_uploads(user)?;
     Ok(Redirect::to("/account"))
 }
 

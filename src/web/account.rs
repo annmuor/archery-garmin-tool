@@ -58,6 +58,8 @@ pub async fn delete(
         ));
     }
     state.store.delete_user(user)?;
+    // A pending Garmin 2FA step holds this user's PRF output.
+    super::garmin::drop_pending_mfa(&state, user);
     let clear = set_cookie(LOGIN_COOKIE, "", 0, "Lax", state.config.secure_cookies());
     Ok(([(header::SET_COOKIE, clear)], Redirect::to("/signin")).into_response())
 }

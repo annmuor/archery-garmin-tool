@@ -384,7 +384,10 @@ async fn detail_and_list_show_chips() {
             at_unix: 1_797_237_000,
             activity_id: Some("1".into()),
         },
-        GarminStatus::Sending { since_unix: 1 },
+        // Recent: an old `Sending` is shown as not sent (retry window over).
+        GarminStatus::Sending {
+            since_unix: archery_journal::web::now_unix(),
+        },
         GarminStatus::NotSent {
             reason: NotSentReason::NeedsReconnect,
         },

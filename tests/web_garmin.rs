@@ -42,6 +42,16 @@ async fn connect(
     .await
 }
 
+/// Flags the user's current Garmin connection as signed out.
+fn flag_signed_out(store: &archery_journal::store::Store, user: archery_journal::model::Id) {
+    let blob = store.garmin(user).unwrap().unwrap().blob;
+    assert!(store.set_garmin_needs_reconnect(user, &blob).unwrap());
+}
+
+fn mfa_pending(t: &TestApp) -> usize {
+    t.state.mfa.lock().unwrap().len()
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -196,6 +206,46 @@ async fn expired_mfa_entries_are_dropped() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_mfa_is_dropped_after_its_ttl() {
+    let (t, fake) = test_app_fake();
+    fake.push_sign_in(Ok(FakeSignIn::NeedsMfa));
+    let mut phone = SoftPasskey::new(true);
+    let a = sign_up(&t, &mut phone).await;
+    let (_, h, _) = connect(&t, &a, &mut phone, &a.cred.clone()).await;
+    assert!(cookie_pair(&h, "aj_mfa").is_some());
+    assert_eq!(mfa_pending(&t), 1);
+    tokio::time::advance(std::time::Duration::from_secs(299)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(mfa_pending(&t), 1, "still pending inside the TTL");
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(mfa_pending(&t), 0, "the PRF is not held past the TTL");
+}
+
+#[tokio::test]
+async fn deleting_account_drops_pending_mfa() {
+    let (t, fake) = test_app_fake();
+    fake.push_sign_in(Ok(FakeSignIn::NeedsMfa));
+    fake.push_sign_in(Ok(FakeSignIn::NeedsMfa));
+    let mut phone = SoftPasskey::new(true);
+    let a = sign_up(&t, &mut phone).await;
+    let mut other_phone = SoftPasskey::new(true);
+    let b = sign_up(&t, &mut other_phone).await;
+    connect(&t, &a, &mut phone, &a.cred.clone()).await;
+    connect(&t, &b, &mut other_phone, &b.cred.clone()).await;
+    assert_eq!(mfa_pending(&t), 2);
+    let (st, _, _) = send(
+        &t.app,
+        post_form("/account/delete", Some(&a.login), "confirm=DELETE"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+    let map = t.state.mfa.lock().unwrap();
+    assert_eq!(map.len(), 1);
+    assert!(map.values().all(|p| p.user == b.user));
+}
+
 #[tokio::test]
 async fn connect_bad_password_shows_message_and_stores_nothing() {
     let (t, fake) = test_app_fake();
@@ -299,7 +349,7 @@ async fn reconnect_replaces_wraps() {
     let a = sign_up(&t, &mut phone).await;
     let (st, _, body) = connect(&t, &a, &mut phone, &a.cred.clone()).await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    t.store.set_garmin_needs_reconnect(a.user).unwrap();
+    flag_signed_out(&t.store, a.user);
 
     let mut laptop = SoftPasskey::new(true);
     let (st, _, body, laptop_cred) = register(
@@ -438,7 +488,7 @@ async fn account_page_states() {
     assert!(body.contains("Disconnect"), "{body}");
     assert!(!body.contains("data-garmin-connect"), "{body}");
 
-    t.store.set_garmin_needs_reconnect(user).unwrap();
+    flag_signed_out(&t.store, user);
     let (_, _, body) = send(&t.app, get("/account", Some(&cookie))).await;
     assert!(
         body.contains("Garmin signed you out. Sign in again to resume auto-upload."),
@@ -686,7 +736,7 @@ async fn garmin_failure_never_fails_save() {
 #[tokio::test]
 async fn save_when_signed_out_of_garmin_needs_reconnect() {
     let mut c = connected().await;
-    c.t.store.set_garmin_needs_reconnect(c.a.user).unwrap();
+    flag_signed_out(&c.t.store, c.a.user);
     let (cookies, assertion) = c.unlock().await;
     let (_, h, id) = c.save(&cookies, &assertion, &b64(&FAKE_PRF)).await;
     assert_eq!(c.status(id), not_sent(NotSentReason::NeedsReconnect));
@@ -764,4 +814,94 @@ async fn disconnect_interrupts_sending_sessions() {
     .await;
     assert_eq!(st, StatusCode::SEE_OTHER);
     assert_eq!(c.status(id), not_sent(NotSentReason::Interrupted));
+}
+
+/// Puts session `id` in `Sending` that started `age_s` seconds ago.
+fn sending_for(c: &Connected, id: Id, age_s: i64) {
+    let since_unix = archery_journal::web::now_unix() - age_s;
+    c.t.store
+        .set_session_garmin(c.a.user, id, &GarminStatus::Sending { since_unix })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_sending_is_shown_as_not_sent() {
+    let c = connected().await;
+    let limit = archery_journal::web::uploader::SENDING_STALE_AFTER.as_secs() as i64;
+    let (_, _, id) = c.save(&c.a.login, "", "").await;
+    let page = format!("/sessions/{}", id_hex(id));
+
+    // Inside the retry window: still sending, no button.
+    sending_for(&c, id, limit - 60);
+    let (_, _, body) = send(&c.t.app, get(&page, Some(&c.a.login))).await;
+    assert!(body.contains("Sending…"), "{body}");
+    assert!(!body.contains(">Send to Garmin<"), "{body}");
+    let (_, _, body) = send(&c.t.app, get("/sessions", Some(&c.a.login))).await;
+    assert!(body.contains("Sending…"), "{body}");
+
+    // Past it: not sent, and it can be sent again.
+    sending_for(&c, id, limit + 60);
+    let (_, _, body) = send(&c.t.app, get(&page, Some(&c.a.login))).await;
+    assert!(!body.contains("Sending…"), "{body}");
+    assert!(body.contains("Not sent"), "{body}");
+    assert!(body.contains(">Send to Garmin<"), "{body}");
+    let (_, _, body) = send(&c.t.app, get("/sessions", Some(&c.a.login))).await;
+    assert!(!body.contains("Sending…"), "{body}");
+    assert!(body.contains("Not sent"), "{body}");
+}
+
+#[tokio::test]
+async fn send_button_accepts_stale_sending_only() {
+    let mut c = connected().await;
+    let limit = archery_journal::web::uploader::SENDING_STALE_AFTER.as_secs() as i64;
+    let (_, _, id) = c.save(&c.a.login, "", "").await;
+    let page = format!("/sessions/{}", id_hex(id));
+    c.fake.push_upload(uploaded());
+    c.fake.push_upload(uploaded());
+
+    sending_for(&c, id, limit - 60);
+    let (cookies, assertion) = c.unlock().await;
+    let form = format!("unlock={}&prf={}", enc(&assertion), enc(&b64(&FAKE_PRF)));
+    send(
+        &c.t.app,
+        post_form(&format!("{page}/garmin"), Some(&cookies), &form),
+    )
+    .await;
+    assert!(matches!(c.status(id), Some(GarminStatus::Sending { .. })));
+    assert!(
+        c.fake.uploads().is_empty(),
+        "an upload may still be running"
+    );
+
+    sending_for(&c, id, limit + 60);
+    let (cookies, assertion) = c.unlock().await;
+    let form = format!("unlock={}&prf={}", enc(&assertion), enc(&b64(&FAKE_PRF)));
+    send(
+        &c.t.app,
+        post_form(&format!("{page}/garmin"), Some(&cookies), &form),
+    )
+    .await;
+    assert!(matches!(
+        c.settled(id).await,
+        Some(GarminStatus::Sent { .. })
+    ));
+    assert_eq!(c.fake.uploads().len(), 1);
+}
+
+#[tokio::test]
+async fn no_unlock_hint_when_connected() {
+    let c = connected().await;
+    let (_, h, id) = c.save(&c.a.login, "", "").await;
+    assert_eq!(c.status(id), not_sent(NotSentReason::NoUnlock));
+    let hint = "No passkey tap — press Send to Garmin to try again.";
+    let (_, _, body) = send(&c.t.app, get(location(&h), Some(&c.a.login))).await;
+    assert!(body.contains(hint), "{body}");
+    // Disconnected: no Send button, so no hint pointing at it.
+    send(
+        &c.t.app,
+        post_form("/garmin/disconnect", Some(&c.a.login), ""),
+    )
+    .await;
+    let (_, _, body) = send(&c.t.app, get(location(&h), Some(&c.a.login))).await;
+    assert!(!body.contains(hint), "{body}");
 }

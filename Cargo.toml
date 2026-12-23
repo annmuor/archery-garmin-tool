@@ -37,5 +37,6 @@ fitparser = "0.12"
 http-body-util = "0.1.5"
 serde_cbor_2 = "0.13"
 tempfile = "3.27.0"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 webauthn-authenticator-rs = { version = "0.6", features = ["softpasskey"] }

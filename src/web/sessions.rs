@@ -10,6 +10,7 @@ use serde::Deserialize;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::auth::{ceremony_clear_cookie, verify_unlock};
+use super::uploader::sending_is_stale;
 use super::{AppError, AppState, CurrentUser, Job, Nav, now_unix, page};
 use crate::calc::compute;
 use crate::export::local_start;
@@ -400,9 +401,26 @@ pub struct UnlockForm {
     prf: String,
 }
 
-/// Sessions that may be (re)sent: not sent, or logged before connecting.
-fn can_send(st: &Option<GarminStatus>) -> bool {
-    matches!(st, None | Some(GarminStatus::NotSent { .. }))
+/// The status as shown and acted on: a `Sending` older than the retry
+/// window can no longer be in flight, so it counts as not sent.
+fn effective(st: &GarminStatus, now: i64) -> GarminStatus {
+    match st {
+        GarminStatus::Sending { since_unix } if sending_is_stale(*since_unix, now) => {
+            GarminStatus::NotSent {
+                reason: NotSentReason::Interrupted,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Sessions that may be (re)sent: not sent (including a stale `Sending`),
+/// or logged before connecting.
+fn can_send(st: &Option<GarminStatus>, now: i64) -> bool {
+    match st {
+        None => true,
+        Some(st) => matches!(effective(st, now), GarminStatus::NotSent { .. }),
+    }
 }
 
 /// `POST /sessions/{id}/garmin` with `{unlock, prf}`: the "Send to Garmin"
@@ -416,7 +434,7 @@ pub async fn send_to_garmin(
 ) -> Result<Response, AppError> {
     let s = owned_session(&state, user, &id)?;
     let had_unlock = !f.unlock.is_empty() || !f.prf.is_empty();
-    if can_send(&s.garmin) && state.store.garmin(user)?.is_some() {
+    if can_send(&s.garmin, now_unix()) && state.store.garmin(user)?.is_some() {
         start_upload(&state, &headers, user, s.id, &f.unlock, &f.prf);
     }
     drop(f);
@@ -424,9 +442,9 @@ pub async fn send_to_garmin(
     Ok(clear_ceremony(&state, had_unlock, to))
 }
 
-fn garmin_chip(st: &GarminStatus) -> Html {
+fn garmin_chip(st: &GarminStatus, now: i64) -> Html {
     html! {
-        @match st {
+        @match effective(st, now) {
             GarminStatus::Sent { .. } => span.badge.sent { "Sent to Garmin" },
             GarminStatus::Sending { .. } => span.badge { "Sending…" },
             GarminStatus::NotSent { .. } => span.badge.warn { "Not sent" },
@@ -434,8 +452,12 @@ fn garmin_chip(st: &GarminStatus) -> Html {
     }
 }
 
-fn not_sent_hint(st: &GarminStatus) -> Option<&'static str> {
+/// `can_send`: the Send to Garmin button is shown.
+fn not_sent_hint(st: &GarminStatus, can_send: bool) -> Option<&'static str> {
     match st {
+        GarminStatus::NotSent {
+            reason: NotSentReason::NoUnlock,
+        } if can_send => Some("No passkey tap — press Send to Garmin to try again."),
         GarminStatus::NotSent {
             reason: NotSentReason::PasskeyNotLinked,
         } => Some(
@@ -471,7 +493,8 @@ pub async fn detail(
     let r = &s.result;
     let base = format!("/sessions/{}", id_hex(s.id));
     let pending = pending_count(&state, user)?;
-    let send = garmin_usable(&state, user)? && can_send(&s.garmin);
+    let now = now_unix();
+    let send = garmin_usable(&state, user)? && can_send(&s.garmin, now);
     Ok(page(
         "Session",
         Nav::Sessions,
@@ -485,8 +508,8 @@ pub async fn detail(
                 div { "rig " (fmt_num(r.hold_seconds)) " s @ " (fmt_num(r.rig_kg)) " kg" }
             }
             @if let Some(g) = &s.garmin {
-                p { (garmin_chip(g)) }
-                @if let Some(h) = not_sent_hint(g) { p.hint { (h) } }
+                p { (garmin_chip(g, now)) }
+                @if let Some(h) = not_sent_hint(g, send) { p.hint { (h) } }
             }
             @if send {
                 form method="post" action={ (base) "/garmin" } data-garmin="send" {
@@ -528,6 +551,7 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> Result<Html, AppError> {
     let all = state.store.sessions(user)?;
+    let now = now_unix();
     let pending_only = q.pending.as_deref() == Some("1");
     let pending = all.iter().filter(|s| s.exported_unix.is_none()).count();
     let shown: Vec<&Session> = all
@@ -549,7 +573,7 @@ pub async fn list(
                     li { a href={ "/sessions/" (id_hex(s.id)) } {
                         span {
                             (local_start(s).format("%-d %b %Y %H:%M")) " · " (s.bow_name)
-                            @if let Some(g) = &s.garmin { " " (garmin_chip(g)) }
+                            @if let Some(g) = &s.garmin { " " (garmin_chip(g, now)) }
                             @else if s.exported_unix.is_none() { " " span.badge { "not in Garmin" } }
                         }
                         span.meta { (s.shots) " shots · " (s.result.kcal) " kcal" }
@@ -585,13 +609,13 @@ pub async fn set_exported(
     Path(id): Path<String>,
     Form(f): Form<ExportedForm>,
 ) -> Result<Response, AppError> {
-    let mut s = owned_session(&state, user, &id)?;
-    s.exported_unix = match f.value.as_str() {
-        "1" => Some(s.exported_unix.unwrap_or_else(now_unix)),
-        "0" => None,
+    let s = owned_session(&state, user, &id)?;
+    // Single-field writes: a concurrent Garmin status update is kept.
+    match f.value.as_str() {
+        "1" => state.store.mark_exported(user, s.id, now_unix())?,
+        "0" => state.store.clear_exported(user, s.id)?,
         _ => return Err(AppError::BadRequest("invalid value".into())),
     };
-    state.store.put_session(user, &s)?;
     Ok(Redirect::to(&format!("/sessions/{}", id_hex(s.id))).into_response())
 }
 
@@ -628,11 +652,10 @@ pub async fn download_fit(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
     refuse_cross_site(&headers)?;
-    let mut s = owned_session(&state, user, &id)?;
+    let s = owned_session(&state, user, &id)?;
     let bytes = crate::fit::encode(&crate::export::activity(&s));
     if s.exported_unix.is_none() {
-        s.exported_unix = Some(now_unix());
-        state.store.put_session(user, &s)?;
+        state.store.mark_exported(user, s.id, now_unix())?;
     }
     Ok(attachment(
         "application/vnd.ant.fit",
@@ -659,9 +682,8 @@ pub async fn download_pending(
     }
     let bytes = crate::export::zip(&pending).map_err(|e| AppError::Internal(e.to_string()))?;
     let now = now_unix();
-    for mut s in pending {
-        s.exported_unix = Some(now);
-        state.store.put_session(user, &s)?;
+    for s in &pending {
+        state.store.mark_exported(user, s.id, now)?;
     }
     let today = DateTime::from_timestamp(now, 0)
         .unwrap_or_default()
