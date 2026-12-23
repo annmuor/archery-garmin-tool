@@ -1,0 +1,14 @@
+{
+  "serviceURL": null,
+  "serviceTicketId": "ST-REDACTED-1",
+  "responseStatus": {
+    "type": "LOGIN_REQUIRED",
+    "message": ""
+  },
+  "responseReason": null,
+  "customerMfaInfo": null,
+  "consentTypeList": null,
+  "captchaAlreadyPassed": false,
+  "samlResponse": null,
+  "authType": "CAS"
+}

@@ -1,0 +1,17 @@
+{
+  "detailedImportResult": {
+    "uploadId": 111,
+    "uploadUuid": {
+      "uuid": "00000000-0000-4000-8000-000000000001"
+    },
+    "owner": 1,
+    "fileSize": 266,
+    "processingTime": 13,
+    "creationDate": "2026-12-23 10:58:25.654 GMT",
+    "ipAddress": "192.0.2.1",
+    "fileName": "archery-session.fit",
+    "report": null,
+    "successes": [],
+    "failures": []
+  }
+}

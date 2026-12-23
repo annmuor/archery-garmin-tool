@@ -1,0 +1,23 @@
+{
+  "detailedImportResult": {
+    "uploadId": 111,
+    "uploadUuid": {
+      "uuid": "00000000-0000-4000-8000-000000000001"
+    },
+    "owner": 1,
+    "fileSize": "",
+    "processingTime": "",
+    "creationDate": "2026-12-23 10:58:25.654 GMT",
+    "ipAddress": null,
+    "fileName": null,
+    "report": null,
+    "successes": [
+      {
+        "internalId": 222,
+        "externalId": null,
+        "messages": null
+      }
+    ],
+    "failures": []
+  }
+}

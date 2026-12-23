@@ -1,0 +1,14 @@
+{
+  "serviceURL": "https://connect.garmin.com/app",
+  "serviceTicketId": "ST-REDACTED-1",
+  "responseStatus": {
+    "type": "SUCCESSFUL",
+    "message": ""
+  },
+  "responseReason": null,
+  "customerMfaInfo": null,
+  "consentTypeList": null,
+  "captchaAlreadyPassed": false,
+  "samlResponse": null,
+  "authType": "CAS"
+}

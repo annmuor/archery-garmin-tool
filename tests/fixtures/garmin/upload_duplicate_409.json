@@ -1,0 +1,26 @@
+{
+  "detailedImportResult": {
+    "uploadId": "",
+    "uploadUuid": null,
+    "owner": 1,
+    "fileSize": 266,
+    "processingTime": 7,
+    "creationDate": "2026-12-23 10:56:54.606 GMT",
+    "ipAddress": "192.0.2.1",
+    "fileName": "archery-session.fit",
+    "report": null,
+    "successes": [],
+    "failures": [
+      {
+        "internalId": 333,
+        "externalId": "444",
+        "messages": [
+          {
+            "code": 202,
+            "content": "Duplicate Activity."
+          }
+        ]
+      }
+    ]
+  }
+}

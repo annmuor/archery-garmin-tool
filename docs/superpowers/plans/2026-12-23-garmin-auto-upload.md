@@ -55,7 +55,7 @@
   pub enum SignIn { Done(GarminTokens), NeedsMfa(MfaPending) }
   pub struct MfaPending { /* opaque: cookies/state needed to finish; Zeroize on drop */ }
 
-  pub enum UploadOutcome { Uploaded { activity_id: Option<String> }, Duplicate }
+  pub enum UploadOutcome { Uploaded { activity_id: Option<String> }, Duplicate { activity_id: Option<String> } }
 
   #[derive(Debug, Clone, Copy, PartialEq)]
   pub enum GarminError { Transient, AuthRejected, BadCredentials, Blocked, Protocol }
@@ -73,15 +73,28 @@
   ```
 - Error mapping: network/timeout/5xx/429 → `Transient`; 401/403 on API with valid-looking tokens → `AuthRejected`; wrong password at SSO → `BadCredentials`; captcha or bot-check page → `Blocked`; anything unparseable → `Protocol`.
 
-- [ ] **Step 1: Read the HAR captures** the owner provides (path outside the repo; never copy them into the repo). Note the SSO endpoints, the ticket parameter, the 2FA form, the upload URL, and the upload success/duplicate responses. Compare these with the community flow (garth: SSO `signin` → ticket → OAuth1 `preauthorized` → OAuth2 `exchange`; upload with `POST /upload-service/upload/.fit` multipart). Write the differences down in a "Protocol notes" section in `src/garmin.rs` module docs.
-- [ ] **Step 2: Save sanitised fixtures.** Put the sign-in page with the CSRF token, the success page with the ticket, the 2FA page, the upload success JSON and the upload duplicate (409) JSON in `tests/fixtures/garmin/`. Replace every secret value (cookies, tokens, email, ticket) with `REDACTED-n` placeholders.
-- [ ] **Step 3: Write failing parser tests** in `src/garmin.rs` `#[cfg(test)]`, one per fixture. Use the parser names below and give each test a matching name, e.g. `parses_csrf`:
-  - `parse_csrf(html) == Some("REDACTED-1")`
-  - `parse_ticket(success_html) == Some("REDACTED-2")`
-  - `is_mfa_page(mfa_html) == true`, and `false` for the success page
-  - `parse_upload(201/202 body) == Ok(UploadOutcome::Uploaded { activity_id: Some(..) })` (or `None` if Garmin answers before processing)
-  - `parse_upload(409 body) == Ok(UploadOutcome::Duplicate)`
-  - `GarminTokens::needs_refresh` is true 60 s before the access token expires and false before that
+**Protocol notes (from the owner's HAR, 2026-12-23; the HAR itself is not in the repo, never ask for it — use these notes and the fixtures):**
+- Web SSO is now a JSON API: `POST https://sso.garmin.com/portal/api/login?clientId=GarminConnect&locale=en-US&service=https%3A%2F%2Fconnect.garmin.com%2Fapp`, body `{"username","password","rememberMe":true,"captchaToken":""}` → `sso_login_success.json` (`serviceTicketId`, `responseStatus.type` = `SUCCESSFUL`, `customerMfaInfo`, `captchaAlreadyPassed`). Other `responseStatus.type` values (wrong password, MFA required, captcha) were not captured: map unknown types to `Protocol`, and anything mentioning MFA (non-null `customerMfaInfo`) to `NeedsMfa`.
+- The browser runs Cloudflare bot JS (`/cdn-cgi/challenge-platform/...`) before login. A non-browser client may get a Cloudflare challenge page (HTML, often 403 with `cf-mitigated: challenge`) → `Blocked`.
+- Web path after login: `GET https://connect.garmin.com/app?ticket=…` sets session cookies; `POST https://connect.garmin.com/services/auth/token/here` → `web_token.json` (Bearer, `expires_in` 86399, **no refresh token**). So the web flow alone cannot meet the ~1-year token goal.
+- Upload (web): `POST https://connect.garmin.com/gc-api/upload-service/upload/.fit`, multipart field `file`. API host equivalent (Bearer): `https://connectapi.garmin.com/upload-service/upload/.fit` (Location headers in the HAR point at `connectapi.garmin.com`).
+  - Accepted: HTTP 202, `upload_accepted_202.json`, `Location: …/activity-service/activity/status/{ts}/{uuid}`. Polling that URL gives 201 + `upload_status_201.json`; `successes[0].internalId` is the activity id. Poll at most ~5 times, 1 s apart; if still processing, return `Uploaded { activity_id: None }`.
+  - Duplicate: HTTP 409, `upload_duplicate_409.json`, `failures[0].messages[0].code == 202` ("Duplicate Activity."). `failures[0].internalId` is the existing activity id → `Duplicate` (extend to `Duplicate { activity_id: Option<String> }` and use it for `Sent`).
+- Activity imports as Archery (typeId 247), local time and calories as in the FIT.
+- The owner's account has no 2FA, so the 2FA path cannot be proven at the gate; implement it from the community flow and test it only with the fake.
+
+**Sign-in strategy:** implement the mobile-app flow first (community garth flow: `https://sso.garmin.com/sso/embed` + `/sso/signin` form with `_csrf`, ticket → `https://connectapi.garmin.com/oauth-service/oauth/preauthorized` (OAuth1, app consumer key) → `/oauth-service/oauth/exchange/user/2.0` (OAuth2), refresh = repeat the exchange with the OAuth1 token; upload to `connectapi.garmin.com` with Bearer). If the gate shows that flow is gone or blocked, try the JSON portal login above for the ticket (with `service` set to the mobile service URL the community uses) before declaring the gate failed. Record which worked in the module docs.
+
+- [x] **Step 1: Read the HAR** — done by the coordinator; notes above.
+- [x] **Step 2: Sanitised fixtures** — done: `tests/fixtures/garmin/{sso_check_login,sso_login_success,web_token,upload_accepted_202,upload_status_201,upload_duplicate_409}.json`. Add HTML fixtures (e.g. a Cloudflare challenge page, the legacy `/sso/signin` success page with the ticket) only as hand-written minimal samples, clearly marked as synthetic.
+- [ ] **Step 3: Write failing parser tests** in `src/garmin.rs` `#[cfg(test)]`, loading fixtures with `include_str!`:
+  - `parse_portal_login(sso_login_success.json) == Ok(PortalLogin::Ticket("ST-REDACTED-1"))`; non-null `customerMfaInfo` → `Ok(PortalLogin::NeedsMfa)`; unknown status type → `Err(Protocol)`
+  - `parse_upload(202, upload_accepted_202.json) == Ok(UploadParse::Pending { status_url })` (from the Location header passed in)
+  - `parse_upload_status(upload_status_201.json) == Ok(Some("222"))`
+  - `parse_upload(409, upload_duplicate_409.json) == Ok(UploadParse::Done(UploadOutcome::Duplicate { activity_id: Some("333") }))`
+  - `is_cloudflare_challenge(403, headers with cf-mitigated: challenge) == true`
+  - legacy-flow `parse_ticket(synthetic success html) == Some(..)`
+  - `GarminTokens::needs_refresh` true within 60 s of access-token expiry, false before
 - [ ] **Step 4: Run** `cargo test garmin::`. Expected: FAIL (functions not defined).
 - [ ] **Step 5: Implement** the parsers, `GarminClient` and `impl GarminApi`. Use `reqwest` with rustls, a cookie jar per sign-in attempt, `.timeout(30 s)`, and the mobile-app user agent and OAuth consumer from the community projects. Add a module-level constant comment saying where they come from.
 - [ ] **Step 6: Run** `cargo test garmin::`. Expected: PASS.
