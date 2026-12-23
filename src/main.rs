@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use archery_journal::calc::{BowParams, BowType, compute};
 use archery_journal::fit::{FitActivity, encode, serial_from_id};
+use archery_journal::garmin::{GarminApi, GarminClient, SignIn, UploadOutcome};
 use archery_journal::store::Store;
 use archery_journal::web;
 use chrono::DateTime;
@@ -21,6 +22,8 @@ enum Cmd {
     FitTest(FitTestArgs),
     /// Run the web server.
     Serve(ServeArgs),
+    /// Check Garmin sign-in, token refresh and upload against a real account.
+    GarminGate(GarminGateArgs),
 }
 
 #[derive(clap::Args)]
@@ -145,10 +148,103 @@ fn fit_test(a: FitTestArgs) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(clap::Args)]
+struct GarminGateArgs {
+    #[arg(long)]
+    email: String,
+    /// The .fit file to upload.
+    #[arg(long, default_value = "gate-archery.fit")]
+    fit: PathBuf,
+    /// Write the tokens here (keep it outside the repo), for repeat runs.
+    #[arg(long)]
+    save_tokens: Option<PathBuf>,
+}
+
+fn read_line(prompt: &str) -> Result<String, String> {
+    eprint!("{prompt}");
+    let mut s = String::new();
+    std::io::stdin()
+        .read_line(&mut s)
+        .map_err(|e| format!("cannot read stdin: {e}"))?;
+    Ok(s.trim().to_string())
+}
+
+fn garmin_gate(a: GarminGateArgs) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let password = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Garmin password: ")
+            .map_err(|e| format!("cannot read password: {e}"))?
+    } else {
+        read_line("")?
+    };
+    let fit = std::fs::read(&a.fit).map_err(|e| format!("cannot read {}: {e}", a.fit.display()))?;
+    let client = GarminClient::new()?;
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let tokens = match client
+            .sign_in(&a.email, &password)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            SignIn::Done(t) => t,
+            SignIn::NeedsMfa(p) => {
+                let code = read_line("Garmin 2FA code: ")?;
+                client
+                    .submit_mfa(p, &code)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        println!("signed in");
+        let tokens = client.refresh(&tokens).await.map_err(|e| e.to_string())?;
+        println!("refreshed");
+        if let Some(path) = &a.save_tokens {
+            save_tokens(
+                path,
+                &serde_json::to_vec(&tokens).map_err(|e| e.to_string())?,
+            )?;
+        }
+        let name = a
+            .fit
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("activity.fit");
+        match client
+            .upload(&tokens, name, fit)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            UploadOutcome::Uploaded {
+                activity_id: Some(id),
+            } => println!("uploaded (activity {id})"),
+            UploadOutcome::Uploaded { activity_id: None } => {
+                println!("uploaded (activity pending)")
+            }
+            UploadOutcome::Duplicate { .. } => println!("duplicate"),
+        }
+        Ok(())
+    })
+}
+
+fn save_tokens(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    f.write_all(data)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn main() -> ExitCode {
     let r = match Cli::parse().cmd {
         Cmd::FitTest(a) => fit_test(a),
         Cmd::Serve(a) => serve(a),
+        Cmd::GarminGate(a) => garmin_gate(a),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
