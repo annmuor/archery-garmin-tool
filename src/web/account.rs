@@ -1,4 +1,4 @@
-//! Account page: passkeys, sign out, delete account.
+//! Account page: passkeys, Garmin, sign out, delete account.
 
 use axum::Form;
 use axum::extract::State;
@@ -14,6 +14,7 @@ pub async fn show(
     CurrentUser(user): CurrentUser,
 ) -> Result<Html, AppError> {
     let n = state.store.credential_ids(user)?.len();
+    let garmin = state.store.garmin(user)?;
     Ok(page(
         "Account",
         Nav::Account,
@@ -23,6 +24,8 @@ pub async fn show(
             p.hint { "Add a passkey on another device or password manager so you can't get locked out. There is no other way to recover the account." }
             button type="button" data-passkey="add" { "Add another passkey" }
             p role="alert" {}
+
+            (super::garmin::section(garmin.as_ref()))
 
             h2 { "Sign out" }
             form method="post" action="/signout" { button type="submit" { "Sign out" } }

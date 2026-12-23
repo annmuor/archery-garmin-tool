@@ -831,6 +831,172 @@ impl GarminApi for GarminClient {
     }
 }
 
+/// Scripted stand-in for Garmin, for tests (integration tests can't see
+/// `cfg(test)` items, so this is always compiled).
+///
+/// Each call takes the next scripted result for its method; a call with
+/// nothing scripted returns `Err(GarminError::Protocol)`. Every call is
+/// recorded so tests can check what reached "Garmin".
+#[doc(hidden)]
+pub mod fake {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::{
+        BoxFuture, GarminApi, GarminError, GarminTokens, MfaPending, SignIn, UploadOutcome,
+    };
+
+    /// A scripted `sign_in` result. `NeedsMfa` makes a dummy [`MfaPending`].
+    pub enum FakeSignIn {
+        Done(GarminTokens),
+        NeedsMfa,
+    }
+
+    /// One recorded `upload` call.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct FakeUpload {
+        /// `access_token` of the tokens it was called with.
+        pub access_token: String,
+        pub file_name: String,
+        pub fit: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct Script {
+        sign_in: VecDeque<Result<FakeSignIn, GarminError>>,
+        mfa: VecDeque<Result<GarminTokens, GarminError>>,
+        refresh: VecDeque<Result<GarminTokens, GarminError>>,
+        upload: VecDeque<Result<UploadOutcome, GarminError>>,
+        sign_ins: Vec<(String, String)>,
+        mfa_codes: Vec<String>,
+        refreshes: Vec<String>,
+        uploads: Vec<FakeUpload>,
+    }
+
+    #[derive(Default)]
+    pub struct FakeGarmin {
+        s: Mutex<Script>,
+    }
+
+    impl FakeGarmin {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Tokens whose every secret field contains `tag`, expiring in a year.
+        pub fn tokens(tag: &str) -> GarminTokens {
+            let far = super::now() + 365 * 24 * 3600;
+            GarminTokens {
+                oauth1_token: format!("{tag}-oauth1-token"),
+                oauth1_secret: format!("{tag}-oauth1-secret"),
+                access_token: format!("{tag}-access-token"),
+                refresh_token: format!("{tag}-refresh-token"),
+                access_expires_at: far,
+                refresh_expires_at: far,
+            }
+        }
+
+        fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+            self.s.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn push_sign_in(&self, r: Result<FakeSignIn, GarminError>) {
+            self.script().sign_in.push_back(r);
+        }
+        pub fn push_mfa(&self, r: Result<GarminTokens, GarminError>) {
+            self.script().mfa.push_back(r);
+        }
+        pub fn push_refresh(&self, r: Result<GarminTokens, GarminError>) {
+            self.script().refresh.push_back(r);
+        }
+        pub fn push_upload(&self, r: Result<UploadOutcome, GarminError>) {
+            self.script().upload.push_back(r);
+        }
+
+        /// `(email, password)` of each `sign_in` call.
+        pub fn sign_ins(&self) -> Vec<(String, String)> {
+            self.script().sign_ins.clone()
+        }
+        /// Code of each `submit_mfa` call.
+        pub fn mfa_codes(&self) -> Vec<String> {
+            self.script().mfa_codes.clone()
+        }
+        /// `access_token` of the tokens each `refresh` call got.
+        pub fn refreshes(&self) -> Vec<String> {
+            self.script().refreshes.clone()
+        }
+        pub fn uploads(&self) -> Vec<FakeUpload> {
+            self.script().uploads.clone()
+        }
+    }
+
+    impl GarminApi for FakeGarmin {
+        fn sign_in<'a>(
+            &'a self,
+            email: &'a str,
+            password: &'a str,
+        ) -> BoxFuture<'a, Result<SignIn, GarminError>> {
+            let r = {
+                let mut s = self.script();
+                s.sign_ins.push((email.to_string(), password.to_string()));
+                s.sign_in.pop_front().unwrap_or(Err(GarminError::Protocol))
+            };
+            Box::pin(async move {
+                match r? {
+                    FakeSignIn::Done(t) => Ok(SignIn::Done(t)),
+                    FakeSignIn::NeedsMfa => Ok(SignIn::NeedsMfa(MfaPending {
+                        client: reqwest::Client::new(),
+                        csrf: "fake-csrf".into(),
+                    })),
+                }
+            })
+        }
+
+        fn submit_mfa<'a>(
+            &'a self,
+            _pending: MfaPending,
+            code: &'a str,
+        ) -> BoxFuture<'a, Result<GarminTokens, GarminError>> {
+            let r = {
+                let mut s = self.script();
+                s.mfa_codes.push(code.to_string());
+                s.mfa.pop_front().unwrap_or(Err(GarminError::Protocol))
+            };
+            Box::pin(async move { r })
+        }
+
+        fn refresh<'a>(
+            &'a self,
+            t: &'a GarminTokens,
+        ) -> BoxFuture<'a, Result<GarminTokens, GarminError>> {
+            let r = {
+                let mut s = self.script();
+                s.refreshes.push(t.access_token.clone());
+                s.refresh.pop_front().unwrap_or(Err(GarminError::Protocol))
+            };
+            Box::pin(async move { r })
+        }
+
+        fn upload<'a>(
+            &'a self,
+            t: &'a GarminTokens,
+            file_name: &'a str,
+            fit: Vec<u8>,
+        ) -> BoxFuture<'a, Result<UploadOutcome, GarminError>> {
+            let r = {
+                let mut s = self.script();
+                s.uploads.push(FakeUpload {
+                    access_token: t.access_token.clone(),
+                    file_name: file_name.to_string(),
+                    fit,
+                });
+                s.upload.pop_front().unwrap_or(Err(GarminError::Protocol))
+            };
+            Box::pin(async move { r })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

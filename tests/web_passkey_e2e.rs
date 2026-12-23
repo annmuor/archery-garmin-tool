@@ -6,87 +6,9 @@
 
 mod web_common;
 
-use axum::http::{HeaderMap, StatusCode};
-use base64::Engine as _;
-use url::Url;
+use axum::http::StatusCode;
 use web_common::*;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
-use webauthn_authenticator_rs::{AuthenticatorBackend, WebauthnAuthenticator};
-use webauthn_rs_proto::{CreationChallengeResponse, RequestChallengeResponse};
-
-fn b64(b: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
-}
-
-fn cookie_pair(h: &HeaderMap, name: &str) -> Option<String> {
-    h.get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str().unwrap().to_string())
-        .find(|c| c.starts_with(&format!("{name}=")) && !c.contains("Max-Age=0"))
-        .map(|c| c.split(';').next().unwrap().to_string())
-}
-
-/// Runs a registration ceremony (`start`/`finish` paths) with `token`.
-/// Returns the finish response and the new credential's raw id.
-async fn register(
-    t: &TestApp,
-    token: &mut impl AuthenticatorBackend,
-    start: &str,
-    finish: &str,
-    start_body: &str,
-    login: Option<&str>,
-) -> (StatusCode, HeaderMap, String, Vec<u8>) {
-    let (st, h, body) = send(&t.app, post_json(start, login, start_body)).await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    let cer = cookie_pair(&h, "aj_cer").unwrap();
-    let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    v["publicKey"]["authenticatorSelection"]["requireResidentKey"] = false.into();
-    v["publicKey"]["authenticatorSelection"]["residentKey"] = "discouraged".into();
-    let ccr: CreationChallengeResponse = serde_json::from_value(v).unwrap();
-    let cred = token
-        .do_registration(Url::parse(ORIGIN).unwrap(), ccr)
-        .unwrap();
-    let raw_id = cred.raw_id.to_vec();
-    let cookies = match login {
-        Some(l) => format!("{l}; {cer}"),
-        None => cer,
-    };
-    let (st, h, body) = send(
-        &t.app,
-        post_json(
-            finish,
-            Some(&cookies),
-            &serde_json::to_string(&cred).unwrap(),
-        ),
-    )
-    .await;
-    (st, h, body, raw_id)
-}
-
-async fn sign_in(
-    t: &TestApp,
-    token: &mut SoftPasskey,
-    cred_id: &[u8],
-    user: u128,
-) -> (StatusCode, HeaderMap, String) {
-    let (st, h, body) = send(&t.app, post_json("/auth/login/start", None, "")).await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    let cer = cookie_pair(&h, "aj_cer").unwrap();
-    let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    v["publicKey"]["allowCredentials"] =
-        serde_json::json!([{ "type": "public-key", "id": b64(cred_id) }]);
-    let rcr: RequestChallengeResponse = serde_json::from_value(v).unwrap();
-    let assertion = token
-        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
-        .unwrap();
-    let mut a = serde_json::to_value(&assertion).unwrap();
-    a["response"]["userHandle"] = b64(&user.to_be_bytes()).into();
-    send(
-        &t.app,
-        post_json("/auth/login/finish", Some(&cer), &a.to_string()),
-    )
-    .await
-}
 
 #[tokio::test]
 async fn register_sign_in_and_add_passkey_end_to_end() {
@@ -150,68 +72,6 @@ async fn register_sign_in_and_add_passkey_end_to_end() {
 use archery_journal::store::GarminRec;
 use archery_journal::vault;
 use archery_journal::web::auth::{self, ApiError};
-
-/// What a browser would report as the PRF output. The server cannot check it
-/// against anything, by design; it only passes it on.
-const FAKE_PRF: [u8; 32] = [7; 32];
-
-struct Account {
-    user: u128,
-    login: String,
-    cred: Vec<u8>,
-}
-
-async fn sign_up(t: &TestApp, token: &mut impl AuthenticatorBackend) -> Account {
-    let invite = format!(r#"{{"invite":"{INVITE}"}}"#);
-    let (st, h, body, cred) = register(
-        t,
-        token,
-        "/auth/register/start",
-        "/auth/register/finish",
-        &invite,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    let (user, _) = t.store.credential(&cred).unwrap().unwrap();
-    Account {
-        user,
-        login: cookie_pair(&h, "aj_login").unwrap(),
-        cred,
-    }
-}
-
-/// Starts an unlock; returns the ceremony cookie headers and the options.
-async fn unlock_start(t: &TestApp, a: &Account, purpose: &str) -> (HeaderMap, serde_json::Value) {
-    let (st, h, body) = send(
-        &t.app,
-        post_json(
-            "/garmin/unlock/start",
-            Some(&a.login),
-            &format!(r#"{{"purpose":"{purpose}"}}"#),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "cookie",
-        cookie_pair(&h, "aj_cer").unwrap().parse().unwrap(),
-    );
-    (headers, serde_json::from_str(&body).unwrap())
-}
-
-/// Signs the unlock challenge with `token`'s credential `cred_id`.
-fn sign(token: &mut impl AuthenticatorBackend, opts: &serde_json::Value, cred_id: &[u8]) -> String {
-    let mut v = opts.clone();
-    v["publicKey"]["allowCredentials"] =
-        serde_json::json!([{ "type": "public-key", "id": b64(cred_id) }]);
-    let rcr: RequestChallengeResponse = serde_json::from_value(v).unwrap();
-    let assertion = token
-        .do_authentication(Url::parse(ORIGIN).unwrap(), rcr)
-        .unwrap();
-    serde_json::to_string(&assertion).unwrap()
-}
 
 fn allowed(opts: &serde_json::Value) -> Vec<String> {
     opts["publicKey"]["allowCredentials"]

@@ -45,6 +45,7 @@ fn serve(a: ServeArgs) -> Result<(), String> {
     let store = Store::open(&a.db).map_err(|e| e.to_string())?;
     let state = web::new_state(store.clone(), &a.origin, &a.invite_code)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let gc_state = state.clone();
     rt.block_on(async move {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -54,6 +55,10 @@ fn serve(a: ServeArgs) -> Result<(), String> {
                     Ok(n) if n > 0 => tracing::info!("gc removed {n} expired records"),
                     Ok(_) => {}
                     Err(e) => tracing::error!("gc: {e}"),
+                }
+                let n = web::garmin::purge_mfa(&gc_state, web::now_unix());
+                if n > 0 {
+                    tracing::info!("gc removed {n} expired Garmin 2FA sign-ins");
                 }
             }
         });

@@ -3,10 +3,12 @@
 pub mod account;
 pub mod auth;
 pub mod bows;
+pub mod garmin;
 pub mod layout;
 pub mod sessions;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
@@ -20,6 +22,7 @@ use tower_http::trace::TraceLayer;
 use url::Url;
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 
+use crate::garmin::{GarminApi, GarminClient};
 use crate::model::Id;
 use crate::store::{Store, StoreError};
 
@@ -71,9 +74,23 @@ pub struct AppState {
     pub store: Store,
     pub config: Arc<Config>,
     pub webauthn: Arc<Webauthn>,
+    pub garmin: Arc<dyn GarminApi>,
+    /// Garmin sign-ins waiting for a 2FA code, keyed by the `aj_mfa` cookie.
+    /// In memory only: they hold the user's PRF output.
+    pub mfa: Arc<Mutex<HashMap<Id, garmin::PendingMfa>>>,
 }
 
 pub fn new_state(store: Store, origin: &str, invite_code: &str) -> Result<AppState, String> {
+    new_state_with(store, origin, invite_code, Arc::new(GarminClient::new()?))
+}
+
+/// Like [`new_state`], with the given Garmin client (tests pass a fake).
+pub fn new_state_with(
+    store: Store,
+    origin: &str,
+    invite_code: &str,
+    garmin: Arc<dyn GarminApi>,
+) -> Result<AppState, String> {
     let config = Config::new(origin, invite_code)?;
     let webauthn = WebauthnBuilder::new(&config.rp_id, &config.origin)
         .and_then(|b| b.rp_name("Archery Journal").build())
@@ -82,6 +99,8 @@ pub fn new_state(store: Store, origin: &str, invite_code: &str) -> Result<AppSta
         store,
         config: Arc::new(config),
         webauthn: Arc::new(webauthn),
+        garmin,
+        mfa: Arc::default(),
     })
 }
 
@@ -272,6 +291,9 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/passkey/start", post(auth::passkey_start))
         .route("/auth/passkey/finish", post(auth::passkey_finish))
         .route("/garmin/unlock/start", post(auth::unlock_start))
+        .route("/garmin/connect", post(garmin::connect))
+        .route("/garmin/mfa", post(garmin::mfa))
+        .route("/garmin/disconnect", post(garmin::disconnect))
         .route(
             "/static/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),

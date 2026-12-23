@@ -140,6 +140,60 @@ for (const btn of document.querySelectorAll('[data-passkey]')) {
   });
 }
 
+// ---------- Garmin connect (account page) ----------
+
+// Step 1: email + password, then a passkey tap (unlock) that protects the
+// token; both go in one request and the password is dropped server-side.
+// Step 2, only if Garmin asks: the 2FA code.
+for (const form of document.querySelectorAll('[data-garmin-connect]')) {
+  const alert = form.querySelector('[role=alert]');
+  const creds = form.querySelector('[data-creds]');
+  const mfa = form.querySelector('[data-mfa]');
+  let stage = 'creds';
+  const show = (s) => {
+    stage = s;
+    creds.hidden = s !== 'creds';
+    mfa.hidden = s !== 'mfa';
+  };
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    alert.textContent = '';
+    const buttons = form.querySelectorAll('button');
+    buttons.forEach((b) => { b.disabled = true; });
+    try {
+      let res;
+      if (stage === 'creds') {
+        const email = form.email.value.trim(), password = form.password.value;
+        if (!email || !password) throw new Error('Enter your Garmin email and password.');
+        if (!window.PublicKeyCredential) throw new Error('This browser does not support passkeys.');
+        const { assertion, prf } = await unlock('connect');
+        res = await postJSON('/garmin/connect', { email, password, assertion, prf });
+        form.password.value = '';
+        if (res.mfa) {
+          show('mfa');
+          form.code.value = '';
+          form.code.focus();
+          return;
+        }
+      } else {
+        const code = form.code.value.trim();
+        if (!code) throw new Error('Enter the code from Garmin.');
+        try {
+          res = await postJSON('/garmin/mfa', { code });
+        } catch (err) {
+          show('creds'); // the pending sign-in is used up; start again
+          throw err;
+        }
+      }
+      location.assign(res.redirect || '/account');
+    } catch (err) {
+      alert.textContent = friendly(err);
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
+    }
+  });
+}
+
 // ---------- bow form ----------
 
 const num = (v) => {

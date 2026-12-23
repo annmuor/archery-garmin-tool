@@ -70,6 +70,10 @@ mod id_hex_serde {
 pub struct ApiError(StatusCode, &'static str);
 
 impl ApiError {
+    pub(crate) const fn new(status: StatusCode, message: &'static str) -> ApiError {
+        ApiError(status, message)
+    }
+
     pub fn status(&self) -> StatusCode {
         self.0
     }
@@ -115,7 +119,7 @@ fn ceremony_set_cookie(state: &AppState, id: Id) -> String {
     )
 }
 
-fn ceremony_clear_cookie(state: &AppState) -> String {
+pub(crate) fn ceremony_clear_cookie(state: &AppState) -> String {
     set_cookie(
         CEREMONY_COOKIE,
         "",
