@@ -32,8 +32,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 chrono = "0.4.46"
+crypto-glue = "0.2.3"
 fitparser = "0.12"
 http-body-util = "0.1.5"
+serde_cbor_2 = "0.13"
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
 webauthn-authenticator-rs = { version = "0.6", features = ["softpasskey"] }

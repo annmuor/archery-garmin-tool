@@ -69,6 +69,31 @@ function assertionJSON(cred) {
   };
 }
 
+// ---------- unlock (passkey + PRF, for the Garmin key) ----------
+
+// Must equal vault::prf_input() (SHA-256 of "archery-journal garmin v1");
+// a Rust test checks it.
+const PRF_INPUT_HEX = 'c1af6f1bf1c5f1fb006326cb4a8075e65337534430c7749147db68b15c7b398d';
+
+const hexToBuf = (h) => Uint8Array.from(h.match(/../g), (b) => parseInt(b, 16)).buffer;
+
+// purpose: 'connect' (any passkey) or 'use' (one that already protects the
+// Garmin key). Resolves to { assertion: <JSON string>, prf: <base64url> };
+// both go to the endpoint that needs the unlock. The PRF output is sent as
+// its own field, never inside the assertion.
+async function unlock(purpose) {
+  const opts = await postJSON('/garmin/unlock/start', { purpose });
+  const req = requestOptions(opts);
+  req.publicKey.extensions = {
+    ...(req.publicKey.extensions || {}),
+    prf: { eval: { first: hexToBuf(PRF_INPUT_HEX) } },
+  };
+  const cred = await navigator.credentials.get(req);
+  const first = cred.getClientExtensionResults().prf?.results?.first;
+  if (!first) throw new Error("This passkey can't protect Garmin sign-in (no PRF support).");
+  return { assertion: JSON.stringify(assertionJSON(cred)), prf: bufToB64url(first) };
+}
+
 const flows = {
   async signin() {
     const opts = await postJSON('/auth/login/start');

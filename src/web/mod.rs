@@ -271,6 +271,7 @@ pub fn app(state: AppState) -> Router {
         .route("/auth/login/finish", post(auth::login_finish))
         .route("/auth/passkey/start", post(auth::passkey_start))
         .route("/auth/passkey/finish", post(auth::passkey_finish))
+        .route("/garmin/unlock/start", post(auth::unlock_start))
         .route(
             "/static/app.css",
             get(|| async { asset("text/css; charset=utf-8", APP_CSS) }),
@@ -296,4 +297,20 @@ pub fn app(state: AppState) -> Router {
                 ),
         )
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// app.js hardcodes the PRF input; it must be `vault::prf_input()` or
+    /// every wrap would be made under a key the server never expects.
+    #[test]
+    fn js_prf_constant_matches() {
+        let want = format!(
+            "const PRF_INPUT_HEX = '{}';",
+            hex(&crate::vault::prf_input())
+        );
+        assert!(APP_JS.contains(&want), "app.js must contain: {want}");
+    }
 }
