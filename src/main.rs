@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use archery_journal::calc::{BowParams, BowType, compute};
 use archery_journal::fit::{FitActivity, encode, serial_from_id};
-use archery_journal::garmin::{GarminApi, GarminClient, SignIn, UploadOutcome};
+use archery_journal::garmin::{GarminApi, GarminClient, SignIn, SignInPath, UploadOutcome};
 use archery_journal::store::Store;
 use archery_journal::web;
 use chrono::DateTime;
@@ -158,6 +158,16 @@ struct GarminGateArgs {
     /// Write the tokens here (keep it outside the repo), for repeat runs.
     #[arg(long)]
     save_tokens: Option<PathBuf>,
+    /// Sign-in flow to try.
+    #[arg(long, value_enum, default_value_t = PathArg::Auto)]
+    path: PathArg,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PathArg {
+    Mobile,
+    Portal,
+    Auto,
 }
 
 fn read_line(prompt: &str) -> Result<String, String> {
@@ -166,31 +176,42 @@ fn read_line(prompt: &str) -> Result<String, String> {
     std::io::stdin()
         .read_line(&mut s)
         .map_err(|e| format!("cannot read stdin: {e}"))?;
-    Ok(s.trim().to_string())
+    // Only the line ending goes; passwords may have spaces.
+    s.truncate(s.trim_end_matches(['\r', '\n']).len());
+    Ok(s)
 }
 
 fn garmin_gate(a: GarminGateArgs) -> Result<(), String> {
     use std::io::IsTerminal;
-    let password = if std::io::stdin().is_terminal() {
+    let password = zeroize::Zeroizing::new(if std::io::stdin().is_terminal() {
         rpassword::prompt_password("Garmin password: ")
             .map_err(|e| format!("cannot read password: {e}"))?
     } else {
         read_line("")?
-    };
+    });
     let fit = std::fs::read(&a.fit).map_err(|e| format!("cannot read {}: {e}", a.fit.display()))?;
     let client = GarminClient::new()?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let tokens = match client
-            .sign_in(&a.email, &password)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        let path = match a.path {
+            PathArg::Mobile => SignInPath::Mobile,
+            PathArg::Portal => SignInPath::Portal,
+            PathArg::Auto => SignInPath::Auto,
+        };
+        let mut trace = Vec::new();
+        let r = client
+            .sign_in_via(path, &a.email, &password, &mut trace)
+            .await;
+        drop(password); // not needed past the sign-in request
+        for line in &trace {
+            eprintln!("{line}");
+        }
+        let tokens = match r.map_err(|e| e.to_string())? {
             SignIn::Done(t) => t,
             SignIn::NeedsMfa(p) => {
                 let code = read_line("Garmin 2FA code: ")?;
                 client
-                    .submit_mfa(p, &code)
+                    .submit_mfa(p, code.trim())
                     .await
                     .map_err(|e| e.to_string())?
             }

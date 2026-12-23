@@ -31,7 +31,7 @@ use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, LOCATION};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -403,6 +403,33 @@ fn oauth1_header_with(
 
 // ----------------------------------------------------------------- client
 
+/// Which sign-in flow to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInPath {
+    Mobile,
+    Portal,
+    /// Mobile, then portal if the mobile sign-in page was unusable.
+    Auto,
+}
+
+/// A failure and the stage it happened at (for non-secret diagnostics).
+type Staged = (&'static str, GarminError);
+
+fn at(stage: &'static str) -> impl Fn(GarminError) -> Staged {
+    move |e| (stage, e)
+}
+
+fn at_signin(stage: &'static str) -> impl Fn(GarminError) -> Staged {
+    move |e| {
+        let e = if e == GarminError::AuthRejected {
+            GarminError::Protocol
+        } else {
+            e
+        };
+        (stage, e)
+    }
+}
+
 pub struct GarminClient {
     http: reqwest::Client,
 }
@@ -481,17 +508,46 @@ impl GarminClient {
         })
     }
 
+    /// Sign in the way the trait does: mobile flow, falling back to the portal
+    /// only if the mobile sign-in page itself was unusable.
     async fn sign_in_impl(&self, email: &str, password: &str) -> Result<SignIn, GarminError> {
-        match self.sign_in_mobile(email, password).await {
-            Err(GarminError::Blocked | GarminError::Protocol) => {
-                self.sign_in_portal(email, password).await
-            }
-            other => other,
-        }
+        self.sign_in_via(SignInPath::Auto, email, password, &mut Vec::new())
+            .await
     }
 
-    async fn sign_in_mobile(&self, email: &str, password: &str) -> Result<SignIn, GarminError> {
-        let http = build_http(true).map_err(|_| GarminError::Protocol)?;
+    /// Sign in via a chosen path. `trace` gets one non-secret line per
+    /// attempt: `path: stage: outcome`.
+    pub async fn sign_in_via(
+        &self,
+        path: SignInPath,
+        email: &str,
+        password: &str,
+        trace: &mut Vec<String>,
+    ) -> Result<SignIn, GarminError> {
+        let mut note = |p: &str, r: &Result<SignIn, Staged>| {
+            trace.push(match r {
+                Ok(_) => format!("{p}: ok"),
+                Err((stage, e)) => format!("{p}: {stage}: {e}"),
+            })
+        };
+        if path != SignInPath::Portal {
+            let r = self.sign_in_mobile(email, password).await;
+            note("mobile", &r);
+            match r {
+                Ok(s) => return Ok(s),
+                // Fall back only while the password has not been sent yet.
+                Err((stage, GarminError::Blocked | GarminError::Protocol))
+                    if path == SignInPath::Auto && matches!(stage, "embed" | "signin-page") => {}
+                Err((_, e)) => return Err(e),
+            }
+        }
+        let r = self.sign_in_portal(email, password).await;
+        note("portal", &r);
+        r.map_err(|(_, e)| e)
+    }
+
+    async fn sign_in_mobile(&self, email: &str, password: &str) -> Result<SignIn, Staged> {
+        let http = build_http(true).map_err(|_| ("client", GarminError::Protocol))?;
         let embed = with_params(
             SSO_EMBED,
             &[
@@ -500,37 +556,45 @@ impl GarminClient {
                 ("gauthHost", SSO),
             ],
         );
-        ok_or_status(fetch(http.get(embed).header("User-Agent", UA_SSO)).await?)?;
+        let r = fetch(http.get(embed).header("User-Agent", UA_SSO))
+            .await
+            .map_err(at("embed"))?;
+        ok_or_status(r).map_err(at("embed"))?;
         let url = with_params(&format!("{SSO}/signin"), &signin_params());
-        let page = ok_or_status(fetch(http.get(&url).header("User-Agent", UA_SSO)).await?)?;
-        let csrf = parse_csrf(&page.body).ok_or(GarminError::Protocol)?;
-        let body = form_body(&[
+        let page = fetch(http.get(&url).header("User-Agent", UA_SSO))
+            .await
+            .map_err(at("signin-page"))?;
+        let page = ok_or_status(page).map_err(at("signin-page"))?;
+        let csrf = parse_csrf(&page.body).ok_or(("signin-page", GarminError::Protocol))?;
+        let body = Zeroizing::new(form_body(&[
             ("username", email),
             ("password", password),
             ("embed", "true"),
             ("_csrf", &csrf),
-        ]);
+        ]));
         let resp = fetch(
             http.post(&url)
                 .header("User-Agent", UA_SSO)
                 .header("Referer", &url)
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(body),
+                .body(String::clone(&body)),
         )
-        .await?;
-        let resp = ok_or_status_html(resp)?;
-        match classify_signin(&resp.body)? {
+        .await;
+        drop(body);
+        let resp =
+            ok_or_status_html(resp.map_err(at("credentials"))?).map_err(at("credentials"))?;
+        match classify_signin(&resp.body).map_err(at("credentials"))? {
             PortalLogin::Ticket(t) => Ok(SignIn::Done(self.tokens_from_ticket(&t).await?)),
             PortalLogin::NeedsMfa => {
-                let csrf = parse_csrf(&resp.body).ok_or(GarminError::Protocol)?;
+                let csrf = parse_csrf(&resp.body).ok_or(("credentials", GarminError::Protocol))?;
                 Ok(SignIn::NeedsMfa(MfaPending { client: http, csrf }))
             }
         }
     }
 
-    /// Fallback: the web portal's JSON login, then the same ticket exchange.
-    async fn sign_in_portal(&self, email: &str, password: &str) -> Result<SignIn, GarminError> {
-        let http = build_http(true).map_err(|_| GarminError::Protocol)?;
+    /// Alternative: the web portal's JSON login, then the same ticket exchange.
+    async fn sign_in_portal(&self, email: &str, password: &str) -> Result<SignIn, Staged> {
+        let http = build_http(true).map_err(|_| ("client", GarminError::Protocol))?;
         let url = with_params(
             PORTAL_LOGIN,
             &[
@@ -539,9 +603,12 @@ impl GarminClient {
                 ("service", SSO_EMBED),
             ],
         );
-        let body = serde_json::json!({
-            "username": email, "password": password, "rememberMe": true, "captchaToken": ""
-        });
+        let body = Zeroizing::new(
+            serde_json::json!({
+                "username": email, "password": password, "rememberMe": true, "captchaToken": ""
+            })
+            .to_string(),
+        );
         let resp = fetch(
             http.post(url)
                 .header("Origin", "https://sso.garmin.com")
@@ -550,14 +617,16 @@ impl GarminClient {
                     "https://sso.garmin.com/portal/sso/en-US/sign-in?clientId=GarminConnect",
                 )
                 .header("Content-Type", "application/json")
-                .body(body.to_string()),
+                .body(String::clone(&body)),
         )
-        .await?;
-        let resp = ok_or_status_html(resp)?;
-        match parse_portal_login(&resp.body)? {
+        .await;
+        drop(body);
+        let resp =
+            ok_or_status_html(resp.map_err(at("portal-login"))?).map_err(at("portal-login"))?;
+        match parse_portal_login(&resp.body).map_err(at("portal-login"))? {
             PortalLogin::Ticket(t) => Ok(SignIn::Done(self.tokens_from_ticket(&t).await?)),
             // The portal's MFA endpoint was never captured.
-            PortalLogin::NeedsMfa => Err(GarminError::Protocol),
+            PortalLogin::NeedsMfa => Err(("portal-login", GarminError::Protocol)),
         }
     }
 
@@ -588,7 +657,7 @@ impl GarminClient {
         .await?;
         let resp = ok_or_status_html(resp)?;
         match classify_signin(&resp.body) {
-            Ok(PortalLogin::Ticket(t)) => self.tokens_from_ticket(&t).await,
+            Ok(PortalLogin::Ticket(t)) => self.tokens_from_ticket(&t).await.map_err(|(_, e)| e),
             // Wrong code serves the MFA page again.
             Ok(PortalLogin::NeedsMfa) | Err(GarminError::BadCredentials) => {
                 Err(GarminError::BadCredentials)
@@ -597,7 +666,10 @@ impl GarminClient {
         }
     }
 
-    async fn tokens_from_ticket(&self, ticket: &str) -> Result<GarminTokens, GarminError> {
+    /// Ticket -> OAuth1 -> OAuth2 during sign-in. A 401/403 here is a broken
+    /// request on our side (signature, consumer), not stale saved tokens, so
+    /// it is `Protocol`, never `AuthRejected`.
+    async fn tokens_from_ticket(&self, ticket: &str) -> Result<GarminTokens, Staged> {
         let params = [
             ("ticket", ticket),
             ("login-url", SSO_EMBED),
@@ -609,15 +681,15 @@ impl GarminClient {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let auth = oauth1_header("GET", &base, &owned, None);
-        let r = ok_or_status(
-            fetch(
-                self.http
-                    .get(with_params(&base, &params))
-                    .header("User-Agent", UA_API)
-                    .header("Authorization", auth),
-            )
-            .await?,
-        )?;
+        let r = fetch(
+            self.http
+                .get(with_params(&base, &params))
+                .header("User-Agent", UA_API)
+                .header("Authorization", auth),
+        )
+        .await
+        .and_then(ok_or_status)
+        .map_err(at_signin("preauthorized"))?;
         let (mut token, mut secret) = (None, None);
         for (k, v) in url::form_urlencoded::parse(r.body.as_bytes()) {
             match k.as_ref() {
@@ -626,8 +698,12 @@ impl GarminClient {
                 _ => {}
             }
         }
-        let (token, secret) = token.zip(secret).ok_or(GarminError::Protocol)?;
-        self.exchange(&token, &secret).await
+        let (token, secret) = token
+            .zip(secret)
+            .ok_or(("preauthorized", GarminError::Protocol))?;
+        self.exchange(&token, &secret)
+            .await
+            .map_err(at_signin("exchange"))
     }
 
     /// OAuth1 token -> fresh OAuth2 tokens.
@@ -942,6 +1018,22 @@ mod tests {
         assert_eq!(
             base64::engine::general_purpose::STANDARD.encode(raw),
             "7/zfauXrL6LSdBbV8YTfnCWafHk="
+        );
+    }
+
+    #[test]
+    fn signin_stage_errors_never_auth_rejected() {
+        assert_eq!(
+            at_signin("x")(GarminError::AuthRejected),
+            ("x", GarminError::Protocol)
+        );
+        assert_eq!(
+            at_signin("x")(GarminError::Blocked),
+            ("x", GarminError::Blocked)
+        );
+        assert_eq!(
+            at("y")(GarminError::AuthRejected),
+            ("y", GarminError::AuthRejected)
         );
     }
 
