@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.11"
 axum = "0.8"
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+hkdf = "0.13"
 hmac = "0.12"
 maud = { version = "0.28", features = ["axum"] }
 rand = "0.10"
