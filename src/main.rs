@@ -43,6 +43,10 @@ struct ServeArgs {
 fn serve(a: ServeArgs) -> Result<(), String> {
     tracing_subscriber::fmt().with_target(false).init();
     let store = Store::open(&a.db).map_err(|e| e.to_string())?;
+    let n = web::prepare_store(&store).map_err(|e| e.to_string())?;
+    if n > 0 {
+        tracing::info!("marked {n} interrupted Garmin uploads");
+    }
     let state = web::new_state(store.clone(), &a.origin, &a.invite_code)?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let gc_state = state.clone();

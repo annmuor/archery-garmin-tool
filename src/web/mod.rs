@@ -6,6 +6,7 @@ pub mod bows;
 pub mod garmin;
 pub mod layout;
 pub mod sessions;
+pub mod uploader;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ use crate::model::Id;
 use crate::store::{Store, StoreError};
 
 pub use layout::{Nav, page};
+pub use uploader::{Job, Uploader, prepare_store};
 
 pub const LOGIN_COOKIE: &str = "aj_login";
 pub const LOGIN_TTL_S: i64 = 90 * 24 * 3600;
@@ -78,6 +80,8 @@ pub struct AppState {
     /// Garmin sign-ins waiting for a 2FA code, keyed by the `aj_mfa` cookie.
     /// In memory only: they hold the user's PRF output.
     pub mfa: Arc<Mutex<HashMap<Id, garmin::PendingMfa>>>,
+    /// Background Garmin uploads; its worker starts on the first enqueue.
+    pub uploader: Uploader,
 }
 
 pub fn new_state(store: Store, origin: &str, invite_code: &str) -> Result<AppState, String> {
@@ -95,12 +99,14 @@ pub fn new_state_with(
     let webauthn = WebauthnBuilder::new(&config.rp_id, &config.origin)
         .and_then(|b| b.rp_name("Archery Journal").build())
         .map_err(|e| format!("webauthn setup: {e}"))?;
+    let uploader = Uploader::new(store.clone(), garmin.clone(), uploader::BACKOFF.to_vec());
     Ok(AppState {
         store,
         config: Arc::new(config),
         webauthn: Arc::new(webauthn),
         garmin,
         mfa: Arc::default(),
+        uploader,
     })
 }
 
